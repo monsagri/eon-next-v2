@@ -41,7 +41,6 @@ class EonConsumptionView extends LitElement {
   private _fetchedDays = 0
 
   connectedCallback() {
-    // eslint-disable-next-line wc/guard-super-call
     super.connectedCallback()
     if (this._selectedDays === 0) {
       this._selectedDays = this.days
