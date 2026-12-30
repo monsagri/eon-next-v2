@@ -8,11 +8,32 @@ Provides rate lookup and off-peak detection from two data sources:
 from __future__ import annotations
 
 import datetime as dt_mod
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, tzinfo
 from typing import Any
 
 from homeassistant.util import dt as dt_util
+
+# A caller-supplied historic-rate source (GBP/kWh for a UTC instant, or None
+# when it has no price for that time).  When one is passed to the costing
+# helpers below they prefer it - so the dashboard split and the Energy
+# Dashboard cost statistic price from the same true-historic rates - and fall
+# back to the current-schedule approximation only where it returns None.
+RateLookup = Callable[[datetime], float | None]
+
+
+def _resolve_rate(
+    meter_data: dict[str, Any],
+    when_utc: datetime,
+    rate_lookup: RateLookup | None,
+) -> float | None:
+    """Prefer a true-historic rate; fall back to the current-schedule rate."""
+    if rate_lookup is not None:
+        rate = rate_lookup(when_utc)
+        if rate is not None:
+            return rate
+    return rate_for_timestamp(meter_data, when_utc)
 
 from .tariff_patterns import TariffRateWindow, get_tariff_pattern
 
@@ -25,6 +46,16 @@ class RateInfo:
     valid_from: str | None = None
     valid_to: str | None = None
     is_off_peak: bool = False
+
+
+@dataclass(slots=True)
+class PeakSplit:
+    """A day's consumption split into peak and off-peak kWh and cost (GBP)."""
+
+    peak_kwh: float
+    offpeak_kwh: float
+    peak_cost: float
+    offpeak_cost: float
 
 
 # ── Internal helpers ───────────────────────────────────────────
@@ -57,6 +88,61 @@ def _find_current_window(
         vt = _parse_dt(entry.get("validTo"))
         if vf is not None and vt is not None and vf <= now_utc < vt:
             return entry
+    return None
+
+
+def _time_in_tod_window(t: time, start: time, end: time) -> bool:
+    """Whether local time *t* falls in ``[start, end)``, allowing midnight wrap."""
+    if start <= end:
+        return start <= t < end
+    return t >= start or t < end
+
+
+def _schedule_day_profile(
+    schedule: list[dict[str, Any]],
+) -> list[tuple[time, time, float]]:
+    """Collapse the schedule into a recurring local time-of-day rate shape.
+
+    Each schedule window (``validFrom``/``validTo``) is mapped to its local
+    time-of-day span; identical spans across different days are collapsed,
+    keeping the most recent rate.  This lets a past slot be priced/classified
+    by time of day even once the live schedule (which only returns a recent
+    window of rates) no longer literally spans that date.  Returns ``[]`` when
+    no usable windows exist.
+    """
+    windows: dict[tuple[time, time], tuple[datetime, float]] = {}
+    for entry in schedule:
+        vf = _parse_dt(entry.get("validFrom"))
+        vt = _parse_dt(entry.get("validTo"))
+        if vf is None or vt is None:
+            continue
+        try:
+            value = float(entry["value"])
+        except (TypeError, ValueError, KeyError):
+            continue
+        start_t = dt_util.as_local(vf).time()
+        end_t = dt_util.as_local(vt).time()
+        if start_t == end_t:
+            # Zero-length or full-day window carries no time-of-day shape.
+            continue
+        key = (start_t, end_t)
+        prev = windows.get(key)
+        if prev is None or vf > prev[0]:
+            windows[key] = (vf, value)
+    return [(start, end, rate) for (start, end), (_vf, rate) in windows.items()]
+
+
+def _profile_rate_pence(
+    schedule: list[dict[str, Any]], when_utc: datetime
+) -> float | None:
+    """Rate (pence) for *when_utc* from the recurring time-of-day profile."""
+    profile = _schedule_day_profile(schedule)
+    if not profile:
+        return None
+    local_t = dt_util.as_local(when_utc).time()
+    for start_t, end_t, rate in profile:
+        if _time_in_tod_window(local_t, start_t, end_t):
+            return rate
     return None
 
 
@@ -421,7 +507,16 @@ def rate_for_timestamp(
             except (TypeError, ValueError, KeyError):
                 pass
 
-    # Strategy 2: pattern by time-of-day (the schedule rarely spans past days).
+    # Strategy 2: a recurring time-of-day profile from the schedule.  The live
+    # schedule only returns a recent window of rates, so once a day has rolled
+    # into the past no window covers it - but its repeating daily shape still
+    # prices it correctly.
+    if schedule:
+        profile_rate = _profile_rate_pence(schedule, when_utc)
+        if profile_rate is not None:
+            return _pence_to_pounds(profile_rate)
+
+    # Strategy 3: pattern by time-of-day (for tariffs with a known structure).
     if schedule:
         distinct = _distinct_rates_pence(schedule)
         if len(distinct) >= 2:
@@ -436,17 +531,200 @@ def rate_for_timestamp(
     return float(unit_rate)
 
 
+def off_peak_for_timestamp(
+    meter_data: dict[str, Any], when_utc: datetime
+) -> bool | None:
+    """Return whether *when_utc* falls in an off-peak period.
+
+    Mirrors :func:`rate_for_timestamp`'s resolution order (schedule window,
+    then tariff pattern) so a slot's cost and its peak/off-peak label always
+    agree.  Returns ``None`` for flat-rate tariffs or when it cannot be
+    classified - callers treat ``None`` as "no split available".
+    """
+    if not meter_data.get("tariff_is_tou", False):
+        return None
+
+    schedule = meter_data.get("tariff_rates_schedule") or []
+    tariff_code = meter_data.get("tariff_code")
+
+    # Strategy 1: a schedule window that actually covers this instant.
+    if schedule and _schedule_has_time_windows(schedule):
+        window = _find_current_window(schedule, when_utc)
+        if window is not None:
+            try:
+                val: float | None = float(window["value"])
+            except (TypeError, ValueError, KeyError):
+                val = None
+            result = _is_off_peak_rate(val, schedule)
+            if result is not None:
+                return result
+
+    # Strategy 2: a recurring time-of-day profile from the schedule, so a past
+    # day still classifies once the live schedule has rolled past it.
+    if schedule:
+        profile_rate = _profile_rate_pence(schedule, when_utc)
+        if profile_rate is not None:
+            result = _is_off_peak_rate(profile_rate, schedule)
+            if result is not None:
+                return result
+
+    # Strategy 3: pattern by time-of-day (for tariffs with a known structure).
+    if schedule:
+        distinct = _distinct_rates_pence(schedule)
+        if len(distinct) >= 2:
+            pattern = get_tariff_pattern(tariff_code)
+            if pattern and pattern.windows:
+                local_time = dt_util.as_local(when_utc).time()
+                return _time_in_off_peak_windows(local_time, pattern.windows)
+
+    return None
+
+
+# Consumption entries coarser than this are daily/hourly buckets, not genuine
+# half-hourly slots, so they cannot be split by time-of-use window.
+_MAX_SPLITTABLE_INTERVAL = timedelta(minutes=31)
+
+
+def split_consumption_by_peak(
+    meter_data: dict[str, Any],
+    entries: list[dict[str, Any]],
+    rate_lookup: RateLookup | None = None,
+) -> dict[str, PeakSplit] | None:
+    """Split half-hourly consumption into per-day peak/off-peak kWh and cost.
+
+    Groups ``entries`` (``interval_start`` + ``consumption`` kWh) by local
+    calendar day and, within each day, apportions usage and cost between peak
+    and off-peak.  Each slot is priced via ``rate_lookup`` (the true historic
+    rate) when supplied, falling back to the current tariff windows otherwise;
+    off-peak classification always uses the time-of-day windows.  Entries
+    coarser than half-hourly (daily/hourly buckets, detected via
+    ``interval_end``) are skipped so they are never mislabelled as a single
+    off-peak slot.
+
+    Returns ``{ISO-date: PeakSplit}`` for time-of-use tariffs, or ``None`` for
+    flat-rate tariffs / when nothing could be split.
+    """
+    if not meter_data.get("tariff_is_tou", False):
+        return None
+
+    totals: dict[str, list[float]] = {}
+    for entry in entries:
+        interval_start = entry.get("interval_start")
+        consumption = entry.get("consumption")
+        if interval_start is None or consumption is None:
+            continue
+        when = _parse_dt(str(interval_start))
+        if when is None:
+            continue
+        interval_end = _parse_dt(str(entry.get("interval_end") or ""))
+        if interval_end is not None and (
+            interval_end - when
+        ) > _MAX_SPLITTABLE_INTERVAL:
+            continue
+        try:
+            kwh = float(consumption)
+        except (TypeError, ValueError):
+            continue
+        when_utc = dt_util.as_utc(when)
+        rate = _resolve_rate(meter_data, when_utc, rate_lookup)
+        off_peak = off_peak_for_timestamp(meter_data, when_utc)
+        if rate is None or off_peak is None:
+            continue
+        day = dt_util.as_local(when_utc).date().isoformat()
+        # [peak_kwh, offpeak_kwh, peak_cost, offpeak_cost]
+        acc = totals.setdefault(day, [0.0, 0.0, 0.0, 0.0])
+        cost = kwh * rate
+        if off_peak:
+            acc[1] += kwh
+            acc[3] += cost
+        else:
+            acc[0] += kwh
+            acc[2] += cost
+
+    if not totals:
+        return None
+
+    return {
+        day: PeakSplit(
+            peak_kwh=round(acc[0], 3),
+            offpeak_kwh=round(acc[1], 3),
+            peak_cost=round(acc[2], 4),
+            offpeak_cost=round(acc[3], 4),
+        )
+        for day, acc in totals.items()
+    }
+
+
+def split_hours_by_peak(
+    meter_data: dict[str, Any],
+    hours: list[tuple[datetime, float]],
+    rate_lookup: RateLookup | None = None,
+) -> dict[str, PeakSplit] | None:
+    """Split hourly ``(hour_start_utc, kWh)`` rows into per-day peak/off-peak.
+
+    The hourly counterpart of :func:`split_consumption_by_peak`, for stored
+    statistics rather than the live half-hourly buffer.  A day needs more than
+    one hour to be split, so a lone daily-bucket row (older history imported at
+    daily granularity) is left alone instead of being mislabelled as a single
+    off-peak hour.
+
+    Hourly resolution is exact when the tariff's off-peak boundary lands on the
+    hour (e.g. 00:00-06:00); for a tariff that switches on a half-hour the
+    boundary hour is assigned whole - a small approximation, flagged to users.
+
+    Returns ``{ISO-date: PeakSplit}`` for time-of-use tariffs, or ``None``.
+    """
+    if not meter_data.get("tariff_is_tou", False):
+        return None
+
+    by_day: dict[str, list[tuple[datetime, float]]] = {}
+    for start_utc, kwh in hours:
+        day = dt_util.as_local(start_utc).date().isoformat()
+        by_day.setdefault(day, []).append((start_utc, kwh))
+
+    totals: dict[str, PeakSplit] = {}
+    for day, day_hours in by_day.items():
+        if len(day_hours) <= 1:
+            # A single row is a daily bucket, not genuine hourly data.
+            continue
+        acc = [0.0, 0.0, 0.0, 0.0]  # peak_kwh, offpeak_kwh, peak_cost, offpeak_cost
+        priced_any = False
+        for start_utc, kwh in day_hours:
+            rate = _resolve_rate(meter_data, start_utc, rate_lookup)
+            off_peak = off_peak_for_timestamp(meter_data, start_utc)
+            if rate is None or off_peak is None:
+                continue
+            cost = kwh * rate
+            if off_peak:
+                acc[1] += kwh
+                acc[3] += cost
+            else:
+                acc[0] += kwh
+                acc[2] += cost
+            priced_any = True
+        if priced_any:
+            totals[day] = PeakSplit(
+                peak_kwh=round(acc[0], 3),
+                offpeak_kwh=round(acc[1], 3),
+                peak_cost=round(acc[2], 4),
+                offpeak_cost=round(acc[3], 4),
+            )
+    return totals or None
+
+
 def cost_consumption_entries(
     meter_data: dict[str, Any],
     entries: list[dict[str, Any]],
+    rate_lookup: RateLookup | None = None,
 ) -> float | None:
-    """Cost half-hourly consumption entries per applicable rate window.
+    """Cost half-hourly consumption entries per applicable rate.
 
-    Each entry (``interval_start`` + ``consumption`` kWh) is priced against
-    the rate in effect at its own interval - correct for time-of-use tariffs
-    where a flat/average rate materially misprices overnight-heavy usage.
-    Returns the total energy cost in GBP (excluding standing charge), or
-    ``None`` when nothing could be priced.
+    Each entry (``interval_start`` + ``consumption`` kWh) is priced via
+    ``rate_lookup`` (the true historic rate) when supplied, falling back to the
+    rate in effect at its own interval from the current schedule - correct for
+    time-of-use tariffs where a flat/average rate materially misprices
+    overnight-heavy usage.  Returns the total energy cost in GBP (excluding
+    standing charge), or ``None`` when nothing could be priced.
     """
     total = 0.0
     priced_any = False
@@ -462,7 +740,7 @@ def cost_consumption_entries(
             kwh = float(consumption)
         except (TypeError, ValueError):
             continue
-        rate = rate_for_timestamp(meter_data, dt_util.as_utc(when))
+        rate = _resolve_rate(meter_data, dt_util.as_utc(when), rate_lookup)
         if rate is None:
             continue
         total += kwh * rate
@@ -608,16 +886,25 @@ def build_day_rates(meter_data: dict[str, Any]) -> list[dict[str, Any]]:
         if rates:
             return rates
 
-    # Pattern fallback - construct windows from known tariff structure
+    # Pattern fallback - construct windows from the known tariff structure.
+    # The pattern alone fixes the peak/off-peak *window times*, so we can draw
+    # them even before the half-hourly schedule arrives (e.g. just after a
+    # restart, when E.ON's first agreements response omits the inline rates).
+    # When we have two distinct schedule rates we use them; otherwise we show
+    # the window times with the mean unit rate as a placeholder for both tiers
+    # until the real per-tier rates land.  Consumers that surface per-tier
+    # prices ignore an equal split, so no misleading rate is shown.
     pattern = get_tariff_pattern(tariff_code)
-    if pattern and pattern.windows and schedule:
-        distinct = _distinct_rates_pence(schedule)
+    if pattern and pattern.windows:
+        distinct = _distinct_rates_pence(schedule) if schedule else []
         if len(distinct) >= 2:
             off_peak_rate = _pence_to_pounds(distinct[0])
             peak_rate = _pence_to_pounds(distinct[-1])
-            return _build_pattern_day_windows(
-                today, now.tzinfo, pattern.windows, off_peak_rate, peak_rate
-            )
+        else:
+            off_peak_rate = peak_rate = float(unit_rate)
+        return _build_pattern_day_windows(
+            today, now.tzinfo, pattern.windows, off_peak_rate, peak_rate
+        )
 
     return []
 

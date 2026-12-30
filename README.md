@@ -47,7 +47,7 @@ After installation an **EON Next** entry appears in the Home Assistant sidebar (
 | Page | What it shows |
 |---|---|
 | **Overview** | Month‑to‑date spend, a projected month‑end total vs last month, a usage‑vs‑standing‑charge split bar, per‑fuel summary cards with 7‑day mini charts, your tariff at a glance, and meter health. |
-| **Electricity** / **Gas** | A stacked daily‑cost chart (usage on top of the standing charge) with a 7d / 30d / 90d / 1y range toggle, headline stat cards (this month, yesterday, unit rate, standing charge), and the latest meter reading. |
+| **Electricity** / **Gas** | A stacked daily‑cost chart (usage on top of the standing charge) with a 7d / 30d / 90d / 1y range toggle, headline stat cards (this month, yesterday, unit rate, standing charge), and the latest meter reading. On time‑of‑use tariffs, recent days split the usage segment into **off‑peak vs peak** and a summary shows off‑peak vs peak kWh and spend. |
 | **Tariff & rates** | Current / previous / next unit rates and standing charges, plus today's rate shape - flat, or shaded off‑peak windows for time‑of‑use tariffs. |
 | **EV charging** | Smart‑charging status, the next scheduled charges, and a half‑hourly schedule strip. |
 | **Settings** | Where account, refresh‑interval and backfill controls live (managed from the integration options), plus historical‑backfill status. |
@@ -55,7 +55,9 @@ After installation an **EON Next** entry appears in the Home Assistant sidebar (
 Notes:
 
 - The panel uses data already fetched by the integration's coordinator - **no extra API calls**.
-- Consumption cost bars apply **today's** unit rate to historical usage (an approximation, surfaced as a footnote in the app), since the API exposes only current rates; standing‑charge segments use the fixed per‑day charge.
+- Consumption cost bars for days **without** a time‑of‑use split apply **today's** unit rate to that day's usage (an approximation, surfaced as a footnote in the app); time‑of‑use split days are priced at the historic rate (see below). Standing‑charge segments use the fixed per‑day charge.
+- **Peak vs off‑peak split (time‑of‑use tariffs).** Any day with sub‑daily consumption is split into off‑peak and peak, priced at the **unit rate in force at the time** — the same published rate history the Energy Dashboard cost statistic uses, so the two agree — falling back to the current rate windows only where no history is available. Coverage grows on its own: each day the integration imports the last few days at **half‑hourly** resolution and keeps them, so after a week you have about a week of split days, after a month about a month, and so on. To split days from **before you installed** the integration, enable the historical backfill — on a time‑of‑use tariff it fetches that history at **half‑hourly** resolution so those days split too (back to the limit of E.ON's half‑hourly data; older still‑daily days render as a single usage segment). See *Historical backfill*.
+  - **Half‑hourly vs hourly resolution.** The most recent few days (the live window) are split from genuine **half‑hourly** data; older days are split from the **hourly** statistics that Home Assistant retains long‑term. This only makes a difference for tariffs whose off‑peak boundary falls on a **half‑hour** (e.g. a switch at 05:30): on older days the boundary hour is then assigned whole, a small approximation. For boundaries on the hour (e.g. off‑peak 00:00–06:00) hourly and half‑hourly give identical results.
 - "Month to date" is a running total computed from daily consumption history; charts offer 7‑day, 30‑day, 90‑day and 1‑year ranges with adaptive labels.
 - Tapping the brand logo opens the Home Assistant sidebar, so you can always navigate away from the dashboard - including on phones and the iOS/Android Companion apps, where the panel fills the screen.
 - The panel is enabled by default. To hide it, go to **Settings → Devices & Services → Eon Next → Configure** and disable "Show EON Next dashboard in sidebar".
@@ -65,7 +67,7 @@ Notes:
 ### Meters, readings and consumption
 
 - Latest electricity and gas meter readings, with reading‑date sensors.
-- Gas conversion from m³ to kWh.
+- Gas conversion from m³ to kWh, for meter readings and for consumption from meters that report m³, with a configurable calorific value.
 - Daily consumption sensors with a deliberate fallback chain: REST half‑hourly → REST daily.
 - Previous‑day consumption sensor (kWh) with data‑quality attributes (`entry_count`, `data_complete`).
 
@@ -99,14 +101,45 @@ When SmartFlex devices are available: smart‑charging schedule status, next cha
 ### Energy Dashboard & statistics
 
 - Current‑price and consumption entities wire directly into Home Assistant's Energy Dashboard.
-- A slow, resumable **historical backfill** imports long‑term statistics (see below).
+- Recent consumption is kept up to date automatically: every refresh re‑imports a **rolling window** (the last three full days plus today) at half‑hourly resolution, so hours that E.ON delivers late or in pieces are corrected on the next refresh.
+- A slow, resumable **historical backfill** imports older long‑term statistics (see below).
+- Each meter also gets a **cost statistic** in GBP (`eon_next:<fuel>_<serial>_cost`) for the Energy Dashboard's "Use an entity tracking the total costs" option. Each hour is priced at the unit rate in force at the time, including VAT, from E.ON's published rates for your tariff and payment method. Single‑register time‑of‑use tariffs (e.g. NEXT Drive) are priced from their published peak/off‑peak history; two‑register Economy‑7 tariffs are not yet costed.
+- Turn on **Include standing charges in Energy Dashboard costs** (Settings → Devices & Services → Eon Next → Configure) to add standing charges to the cost statistic. Each hour, with or without usage data, carries its share of that day's charge, so daily and monthly costs match the bill's totals. Changing the option reprices the whole history.
 - A diagnostic status sensor reports backfill progress.
 
 ### Reliability
 
-- Home Assistant re‑auth support for password changes.
+- Home Assistant re‑auth support when sign‑in fails or the API key is rotated or revoked.
+- A refresh token rejected by E.ON falls back automatically to the stored API key, so a routine token expiry no longer triggers a manual re‑auth prompt.
 - Transient connectivity failures during login defer setup instead of invalidating stored credentials.
 - Auth/login GraphQL requests retry once over IPv4 after connector‑level network‑unreachable failures.
+
+## Energy Dashboard setup
+
+Configure the Energy Dashboard under **Settings → Energy**. Each meter has two statistics to wire up.
+
+### Which statistics to use
+
+| Fuel | Field | Statistic ID |
+|---|---|---|
+| Electricity | Electricity consumption | `eon_next:electricity_<serial>_consumption` |
+| Electricity | Cost | `eon_next:electricity_<serial>_cost` |
+| Gas | Gas consumption | `eon_next:gas_<serial>_consumption` |
+| Gas | Cost | `eon_next:gas_<serial>_cost` |
+
+Replace `<serial>` with your meter's serial number. You can find it on any sensor entity — for example `sensor.23j0002846_current_unit_rate` → serial is `23j0002846`.
+
+Use the **`_cost` external statistic** for the cost field, not the `sensor.<serial>_gas_kwh_cost` cost-tracker entity. The statistic is priced from E.ON's published rate history so it handles rate changes correctly and stays monotonically increasing, while the cost-tracker sensor resets monthly and can produce negative readings in the Energy Dashboard.
+
+### After a fresh install or an update that adds new statistics
+
+HA loads its list of available statistics at startup. A statistic written for the first time **after** a restart — for example the gas cost statistic added in v2.7.0 — won't appear in the Energy Dashboard selector until the next restart:
+
+1. Install the update (or complete a fresh install) and restart HA.
+2. Wait for the first coordinator poll (~30 minutes) — this writes the new statistics to the recorder.
+3. **Restart HA a second time.** The new statistics now appear in the **Cost** dropdown in the Energy Dashboard.
+
+This two-restart sequence is only needed once per new statistic. On all subsequent restarts the statistics are already in the recorder and appear in the selector immediately.
 
 ## Lovelace cards
 
@@ -133,6 +166,7 @@ resources:
 
 - Home Assistant `2026.3.0` or newer (which requires Python 3.14).
 - An active E.ON Next account.
+- An E.ON Next **API key** (`sk_live_…`) — E.ON no longer accepts email/password logins, so a key is required. See [Signing in with an API key](#signing-in-with-an-api-key) below.
 
 ## Install with HACS (recommended)
 
@@ -164,29 +198,81 @@ Or add it manually:
 
 ## Reauthentication
 
-If credentials expire or your password changes, Home Assistant prompts for re‑authentication. Open the integration card and complete the re‑auth flow to restore updates.
+If your login expires or your API key changes, Home Assistant prompts for re‑authentication. Open the integration card and complete the re‑auth flow to restore updates. In most cases you can **reuse the same API key** you saved when first setting up — the key is long‑lived, so you only need to generate a new one from the E.ON website if it has been rotated or revoked.
+
+### Signing in with an API key
+
+E.ON has removed password logins from its API, so the integration signs in with a long-lived per-account API key, entered in the **API key** field of the setup or re-auth form. Existing entries that still hold a password will ask for re-authentication once; the stored password is cleared when you submit the key.
+
+To create a key:
+
+1. Log in to your account at [www.eonnext.com](https://www.eonnext.com) in a desktop browser.
+2. Open the browser developer tools (F12) and go to the **Console** tab. Browsers may ask you to type `allow pasting` first.
+3. Paste the script below and press Enter. It reads the session token your browser already holds, only talks to `api.eonnext-kraken.energy`, and creates a key only if you do not already have one.
+4. Copy the key (it starts with `sk_live_`), store it in a password manager, and paste it into Home Assistant. It is shown once and should be treated like a password.
+
+```js
+(async () => {
+  const url = 'https://api.eonnext-kraken.energy/v1/graphql/';
+  const entry = Object.keys(localStorage).find((k) => {
+    if (!k.startsWith('@@auth0spajs@@')) return false;
+    try { return !!JSON.parse(localStorage[k]).id_token; } catch { return false; }
+  });
+  if (!entry) return console.log('No logged-in session found - log in first.');
+  const token = JSON.parse(localStorage[entry]).id_token;
+  const gql = (query) => fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', authorization: 'Bearer ' + token },
+    body: JSON.stringify({ query }),
+  }).then((r) => r.json());
+  const existing = await gql('query { viewer { liveSecretKey } }');
+  if (existing.errors || existing.data.viewer.liveSecretKey) {
+    return console.log('Not creating a key (one may already exist):', JSON.stringify(existing.errors ?? existing.data));
+  }
+  const created = await gql('mutation { regenerateSecretKey { key } }');
+  console.log('API key:', created.data?.regenerateSecretKey?.key ?? JSON.stringify(created.errors));
+})();
+```
+
+Only run console scripts you have read and understand. If a key already exists the script will not replace it; use the key you saved earlier.
 
 ## Historical backfill (configurable)
 
 The integration supports a slow, resumable historical backfill for Energy Dashboard statistics.
 
+The two importers split the timeline so they never double‑count: the live refresh owns the rolling window (from local midnight three days ago until now), and the backfill is for anything older. On a new install the Energy Dashboard therefore fills in the last few days straight away; enable the backfill if you also want earlier history. Days outside the window are not revisited automatically, so after an outage longer than three days, extend the backfill look‑back to fill the gap.
+
 - Configure it in **Settings → Devices & Services → Eon Next → Configure**.
 - Progress is persisted and resumes across Home Assistant restarts.
 - To force a true full‑history rebuild, enable the option to clear/rebuild existing Eon statistics first.
 - Backfill runs **alongside** live 30‑minute imports rather than suspending them: each historical chunk is spliced into the existing statistics and later cumulative sums are recomputed, so current‑day Energy Dashboard data keeps updating while history fills in.
+- **Per‑fuel control.** Electricity and gas each have their own "Backfill … meters" switch (both on by default). Turning one off leaves that fuel's statistics completely untouched. To **re‑run just one fuel** — for example to rebuild gas after the m³→kWh fix without disturbing electricity — turn that fuel **off, save, then on again**: re‑including a fuel resets only its meters, so it re‑clears (if rebuild is on) and re‑imports that fuel alone.
+- **Resolution is tariff‑driven.** Meters on a **time‑of‑use** tariff (e.g. NEXT Drive) are backfilled at **half‑hourly** resolution so historic days can be split into off‑peak vs peak; **flat‑rate** meters are backfilled as cheaper daily totals. Where E.ON holds no half‑hourly data for an older period, a time‑of‑use meter falls back to daily for those days automatically. There is no separate switch — this follows the meter's tariff.
 
 Conservative defaults:
 
 | Option | Default |
 |---|---|
 | Backfill enabled | off |
+| Backfill electricity meters | on |
+| Backfill gas meters | on |
 | Lookback | `3650` days |
 | Chunk size | `1` day per request |
 | Requests per run | `1` |
 | Run interval | `180` minutes |
 | Delay between requests | `300` seconds |
 
+## Gas calorific value
+
+Gas readings and m³ consumption are converted to kWh with a calorific value of `38` MJ/m³ by default. Your supplier uses the real value for your area, which is shown on your gas bill. Set it in **Settings → Devices & Services → Eon Next → Configure** so the kWh figures match your bill. The new value applies to readings imported from then on; to recalculate older statistics, rebuild them with the backfill.
+
 ## Upgrade notes
+
+**Gas from m³ meters is now converted to kWh.** Smart gas meters that report in cubic metres were previously stored as kWh, making gas consumption, cost and the Energy Dashboard roughly **11× too low**. New data is now correct automatically. However, **gas statistics already imported in m³ are not re‑converted on their own** — the backfill keeps a per‑meter cursor and won't re‑fetch finished days — so you may see a step in the gas Energy Dashboard (old m³ values next to new kWh ones). To fix the history, re‑run the gas backfill on its own: **Settings → Devices & Services → Eon Next → Configure**, turn **Backfill gas meters** off and save, then turn it back on (with "Clear and rebuild statistics" enabled). This rebuilds gas in kWh and leaves electricity untouched. See *Historical backfill → Per‑fuel control*.
+
+Consumption statistics now use a rolling live window (see *Historical backfill*). On first refresh after upgrading, any daily statistic that backfill left within the last three days is replaced by that day's real half‑hourly hours rather than added to. Older statistics are untouched.
+
+E.ON's consumption endpoint rejects `group_by=half_hour`, which previously left the integration permanently on daily data; the live request now omits `group_by`, which returns half‑hourly slots.
 
 In `1.2.0`, the `Daily Consumption` sensor state class changed to `total` and now provides a data‑driven `last_reset` for improved Energy Dashboard compatibility. If your instance still has long‑term statistics from older semantics (`measurement` or `total_increasing`), you may need to recreate affected statistics/dashboard cards.
 

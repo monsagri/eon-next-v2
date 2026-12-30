@@ -7,7 +7,7 @@ import logging
 import os
 from typing import Any
 
-from homeassistant.components.http import StaticPathConfig
+from homeassistant.components.http import StaticPathConfig  # pyright: ignore[reportPrivateImportUsage]
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
@@ -16,15 +16,19 @@ from homeassistant.helpers import entity_registry as er
 from .backfill import EonNextBackfillManager
 from .const import (
     CARDS_URL,
+    CONF_API_KEY,
     CONF_EMAIL,
-    CONF_PASSWORD,
+    CONF_GAS_CALORIFIC_VALUE,
+    CONF_INCLUDE_STANDING_CHARGE,
     CONF_REFRESH_TOKEN,
     CONF_SHOW_CARD,
     CONF_SHOW_PANEL,
+    DEFAULT_INCLUDE_STANDING_CHARGE,
     DEFAULT_SHOW_CARD,
     DEFAULT_SHOW_PANEL,
     DEFAULT_UPDATE_INTERVAL_MINUTES,
     DOMAIN,
+    GAS_CALORIC_VALUE,
     INTEGRATION_VERSION,
     PLATFORMS,
 )
@@ -222,6 +226,9 @@ async def _async_migrate_unique_ids(
 async def async_setup_entry(hass: HomeAssistant, entry: EonNextConfigEntry) -> bool:
     """Set up Eon Next from a config entry."""
     api = EonNext()
+    api.gas_calorific_value = entry.options.get(
+        CONF_GAS_CALORIFIC_VALUE, GAS_CALORIC_VALUE
+    )
     authenticated = False
 
     def _persist_refresh_token(refresh_token: str) -> None:
@@ -234,8 +241,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: EonNextConfigEntry) -> b
         )
 
     api.set_token_update_callback(_persist_refresh_token)
-    api.username = entry.data[CONF_EMAIL]
-    api.password = entry.data[CONF_PASSWORD]
+    api.api_key = entry.data.get(CONF_API_KEY) or None
 
     # All login, account/meter loading, and manager initialisation is wrapped
     # so that a failure is mapped to the correct HA outcome (re-auth vs retry)
@@ -251,18 +257,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: EonNextConfigEntry) -> b
                 _LOGGER.debug("Authenticated using stored refresh token")
             else:
                 _LOGGER.debug(
-                    "Stored refresh token expired, falling back to credentials"
+                    "Stored refresh token expired, falling back to API key"
                 )
 
-        # Fall back to username/password if refresh token was unavailable.
+        # Fall back to the API key if the refresh token was unavailable.  E.ON
+        # no longer accepts passwords, so an entry without a key goes straight
+        # to re-auth rather than sending credentials that cannot work.
         if not authenticated:
-            authenticated = await api.login_with_username_and_password(
-                entry.data[CONF_EMAIL], entry.data[CONF_PASSWORD]
-            )
+            if api.api_key:
+                authenticated = await api.login_with_api_key(api.api_key)
             if not authenticated:
                 raise ConfigEntryAuthFailed("Failed to authenticate with Eon Next")
 
         coordinator = EonNextCoordinator(hass, api, DEFAULT_UPDATE_INTERVAL_MINUTES)
+        coordinator.include_standing_charge = entry.options.get(
+            CONF_INCLUDE_STANDING_CHARGE, DEFAULT_INCLUDE_STANDING_CHARGE
+        )
         backfill = EonNextBackfillManager(hass, entry, api, coordinator)
         cost_trackers = EonNextCostTrackerManager(hass, entry.entry_id, coordinator)
         await backfill.async_prime()

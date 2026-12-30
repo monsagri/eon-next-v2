@@ -9,17 +9,20 @@ import {
   type FuelKind,
   type MonthSplit,
   type StackedBar,
+  backfillProgress,
   computeMonthCost,
   computeMonthSplit,
   findMeter,
   formatPence,
   formatPounds,
-  formatRatePounds,
   formatShortDate,
   greeting,
   isTimeOfUse,
   projectMonth,
+  readDayRates,
   round2,
+  splitDayRates,
+  summariseRateWindows,
   toStackedBars
 } from '../../utils/dashboard-data'
 import type { DashboardPage } from './pages'
@@ -80,7 +83,7 @@ class EonOverviewPage extends LitElement {
   }
 
   private _split(meter: MeterSummary | null): MonthSplit {
-    if (!meter?.serial) return { usage: 0, standing: 0, total: 0, days: 0 }
+    if (!meter?.serial) return { usage: 0, standing: 0, total: 0, days: 0, usageDays: 0 }
     return computeMonthSplit(
       this._history[meter.serial] ?? [],
       meter.unit_rate,
@@ -109,8 +112,16 @@ class EonOverviewPage extends LitElement {
     const standing = round2(elecSplit.standing + gasSplit.standing)
     const total = round2(usage + standing)
     const monthName = now.toLocaleDateString(locale, { month: 'long' })
-    const daysIn = Math.max(elecSplit.days, gasSplit.days, now.getDate())
-    const perDay = daysIn > 0 ? round2(total / daysIn) : 0
+    // Use the same run-rate logic as projectMonth: divide usage by days that
+    // actually have readings (not calendar days) so the E.ON 1-2 day data lag
+    // doesn't dilute the figure. Standing charge is a fixed daily amount.
+    const usageDays = Math.max(elecSplit.usageDays, gasSplit.usageDays)
+    const standingPerDay = (elec?.standing_charge ?? 0) + (gas?.standing_charge ?? 0)
+    const perDay = usageDays > 0 ? round2(usage / usageDays + standingPerDay) : 0
+    // Project from days that actually have usage (E.ON lags 1-2 days), not
+    // calendar days - else early in a month the run-rate collapses to ~0 and
+    // "vs last month" shows a wild drop. null until there's enough real data.
+    const projection = projectMonth(usage, usageDays, standingPerDay, now)
 
     return html`
       <div class="page">
@@ -123,7 +134,7 @@ class EonOverviewPage extends LitElement {
           })}
         </div>
 
-        ${this._renderHero(monthName, total, usage, standing, daysIn, perDay)}
+        ${this._renderHero(monthName, total, usage, standing, usageDays, perDay, projection)}
         ${this._renderFuelCards(elec, elecSplit, gas, gasSplit)}
         ${this._renderTariffAndHealth(elec, gas)}
       </div>
@@ -135,8 +146,9 @@ class EonOverviewPage extends LitElement {
     total: number,
     usage: number,
     standing: number,
-    daysIn: number,
-    perDay: number
+    usageDays: number,
+    perDay: number,
+    projection: number | null
   ) {
     const usagePct = total > 0 ? (usage / total) * 100 : 0
     const standPct = total > 0 ? (standing / total) * 100 : 0
@@ -151,11 +163,11 @@ class EonOverviewPage extends LitElement {
             </div>
             <div class="serif hero-total">${formatPounds(total)}</div>
             <div class="hero-sub">
-              ${daysIn} day${daysIn === 1 ? '' : 's'} in · about
+              ${usageDays} day${usageDays === 1 ? '' : 's'} of readings · about
               <b>${formatPounds(perDay)}</b> a day
             </div>
           </div>
-          ${this._renderProjection(total)}
+          ${this._renderProjection(projection)}
         </div>
 
         <div class="hero-split">
@@ -197,11 +209,22 @@ class EonOverviewPage extends LitElement {
     `
   }
 
-  private _renderProjection(total: number) {
+  private _renderProjection(projection: number | null) {
     if (!this.showProjection) return nothing
-    const now = new Date()
-    const projection = projectMonth(total, now)
 
+    // Too little of this month has real data yet (E.ON's usage lags a day or
+    // two): a projection now would be wildly low, so show a placeholder rather
+    // than a misleading "on track for" / "vs last month".
+    if (projection == null) {
+      return html`
+        <div class="projection">
+          <div class="muted proj-label">On track for</div>
+          <div class="muted proj-collecting">Collecting this month's data…</div>
+        </div>
+      `
+    }
+
+    const now = new Date()
     // Previous-month comparison, only when every meter has last-month data.
     const meters = this.summary?.meters ?? []
     let prevTotal = 0
@@ -294,11 +317,46 @@ class EonOverviewPage extends LitElement {
               ></eon-stacked-bar-chart>`
             : html`<div class="fuel-chart-empty"></div>`
         }
-        <div class="fuel-foot muted">
-          <span>${formatPence(meter.unit_rate)} /kWh</span>
-          <span>${formatPence(meter.standing_charge, 0)} /day standing</span>
-        </div>
+        <div class="legend fuel-foot">${this._fuelFootItems(kind, meter)}</div>
       </button>
+    `
+  }
+
+  /** A legend swatch + label, matching the chart legend on the meter page. */
+  private _legendItem(color: string, text: string) {
+    return html`<span class="legend-item">
+      <span class="legend-swatch" style="background:${color}"></span>${text}
+    </span>`
+  }
+
+  /**
+   * Fuel-card footer rates as legend items (blob + muted text). On a time-of-use
+   * electricity meter the unit rate splits into off-peak and peak; otherwise a
+   * single unit rate is shown. Standing charge always closes the row.
+   */
+  private _fuelFootItems(kind: FuelKind, meter: MeterSummary) {
+    const fuel = FUEL[kind]
+    const standing = this._legendItem(
+      fuel.standColor,
+      `${formatPence(meter.standing_charge, 0)} /day standing`
+    )
+    const { peak, offPeak } = splitDayRates(readDayRates(this.hass, meter.serial ?? null))
+    // Require distinct tiers: while the schedule is still loading the windows
+    // carry a placeholder mean rate for both, which must not read as a split.
+    const showSplit =
+      isTimeOfUse(this.hass, meter.serial ?? null) &&
+      peak != null &&
+      offPeak != null &&
+      peak !== offPeak
+    if (showSplit) {
+      return html`
+        ${this._legendItem('var(--eon-green-light)', `${formatPence(offPeak)} off-peak`)}
+        ${this._legendItem(fuel.usageColor, `${formatPence(peak)} peak`)} ${standing}
+      `
+    }
+    return html`
+      ${this._legendItem(fuel.usageColor, `${formatPence(meter.unit_rate)} /kWh`)}
+      ${standing}
     `
   }
 
@@ -313,9 +371,12 @@ class EonOverviewPage extends LitElement {
 
   private _renderTariffCard(elec: MeterSummary | null, gas: MeterSummary | null) {
     const tariffName = elec?.tariff_name ?? gas?.tariff_name ?? 'Tariff unavailable'
-    const tou =
-      isTimeOfUse(this.hass, elec?.serial ?? null) ||
-      isTimeOfUse(this.hass, gas?.serial ?? null)
+    const elecTou = isTimeOfUse(this.hass, elec?.serial ?? null)
+    const tou = elecTou || isTimeOfUse(this.hass, gas?.serial ?? null)
+    // Rates themselves live on the fuel cards / charts; here we summarise *when*
+    // the cheaper and dearer windows fall, for time-of-use electricity only.
+    const windows = summariseRateWindows(readDayRates(this.hass, elec?.serial ?? null))
+    const showWindows = elecTou && (windows.offPeak.length > 0 || windows.peak.length > 0)
 
     return html`
       <button
@@ -329,37 +390,51 @@ class EonOverviewPage extends LitElement {
           </div>
           <span class="pill pill--dark">${tou ? 'Time-of-use' : 'Flat rate'}</span>
         </div>
-        <div class="tariff-stats">
-          <div>
-            <div class="tariff-stat-value">${formatRatePounds(elec?.unit_rate)}</div>
-            <div class="tariff-stat-label">Electricity /kWh</div>
-          </div>
-          <div>
-            <div class="tariff-stat-value">${formatRatePounds(gas?.unit_rate)}</div>
-            <div class="tariff-stat-label">Gas /kWh</div>
-          </div>
-          <div class="tariff-note">
-            <div class="accent">
-              ${tou ? 'Off-peak window available' : 'No cheaper window today'}
-            </div>
-            <div class="tariff-stat-label">
-              ${tou ? 'shift usage to save' : 'same price around the clock'}
-            </div>
-          </div>
-        </div>
+        ${
+          showWindows
+            ? html`<div class="tariff-windows">
+                ${
+                  windows.offPeak.length
+                    ? this._windowRow(
+                        'Off-peak',
+                        windows.offPeak,
+                        'var(--eon-green-light)'
+                      )
+                    : nothing
+                }
+                ${
+                  windows.peak.length
+                    ? this._windowRow('Peak', windows.peak, 'var(--eon-elec)')
+                    : nothing
+                }
+              </div>`
+            : tou
+              ? // Time-of-use tariff, but the peak/off-peak rate windows
+                // haven't arrived from the API yet. Don't imply a flat rate.
+                html`<div class="tariff-flat-hint tariff-loading-hint">
+                  Getting tariff rate figures…
+                </div>`
+              : html`<div class="tariff-flat-hint">Same price around the clock.</div>`
+        }
       </button>
+    `
+  }
+
+  /** One off-peak/peak row: a colour-coded label and its time range(s). */
+  private _windowRow(label: string, ranges: string[], color: string) {
+    return html`
+      <div class="tariff-window">
+        <span class="tariff-window-label" style="color:${color}">${label}</span>
+        <span class="tariff-window-times">${ranges.join(', ')}</span>
+      </div>
     `
   }
 
   private _renderHealthCard(meter: MeterSummary | null) {
     const locale = this.hass?.language ?? 'en'
     const backfill = this._backfill.data
-    const pct =
-      backfill && backfill.total_meters > 0
-        ? Math.round((backfill.completed_meters / backfill.total_meters) * 100)
-        : backfill?.enabled === false
-          ? 0
-          : 100
+    // Day-weighted across meters, so two part-done meters don't both read 0%.
+    const pct = backfillProgress(backfill).pct ?? (backfill?.enabled === false ? 0 : 100)
     const meterCount = this.summary?.meters.length ?? 0
     const reading =
       meter?.latest_reading != null

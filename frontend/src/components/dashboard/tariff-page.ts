@@ -10,7 +10,8 @@ import {
   formatRatePounds,
   isTimeOfUse,
   readDayRates,
-  readRateWindow
+  readRateWindow,
+  splitDayRates
 } from '../../utils/dashboard-data'
 import type { HalfHourBar } from './halfhour-strip'
 import './halfhour-strip'
@@ -63,6 +64,14 @@ class EonTariffPage extends LitElement {
     if (validFrom) dates.push(`started ${fullDate(validFrom, locale)}`)
     if (validTo) dates.push(`locked until ${fullDate(validTo, locale)}`)
 
+    // On a time-of-use tariff, show peak and off-peak unit rates instead of the
+    // single (averaged) rate. Off-peak uses the green shared with the rate strip
+    // and the usage bars.
+    const { peak, offPeak } = splitDayRates(readDayRates(this.hass, elec?.serial ?? null))
+    // Distinct tiers only: a still-loading schedule yields a placeholder mean
+    // rate for both windows, which must not be shown as a peak/off-peak split.
+    const showSplit = tou && peak != null && offPeak != null && peak !== offPeak
+
     return html`
       <div class="card card--dark tariff-hero">
         <div class="tariff-hero-head">
@@ -80,7 +89,19 @@ class EonTariffPage extends LitElement {
           </span>
         </div>
         <div class="tariff-hero-stats">
-          ${this._heroStat('Electricity unit', formatRatePounds(elec?.unit_rate), 'per kWh', 'var(--eon-elec)')}
+          ${
+            showSplit
+              ? html`
+                  ${this._heroStat('Elec peak', formatRatePounds(peak), 'per kWh', 'var(--eon-elec)')}
+                  ${this._heroStat('Elec off-peak', formatRatePounds(offPeak), 'per kWh', 'var(--eon-green-light)')}
+                `
+              : this._heroStat(
+                  'Electricity unit',
+                  formatRatePounds(elec?.unit_rate),
+                  'per kWh',
+                  'var(--eon-elec)'
+                )
+          }
           ${this._heroStat('Elec standing', formatRatePounds(elec?.standing_charge), 'per day', 'var(--eon-elec-standing)')}
           ${this._heroStat('Gas unit', formatRatePounds(gas?.unit_rate), 'per kWh', 'var(--eon-gas)')}
           ${this._heroStat('Gas standing', formatRatePounds(gas?.standing_charge), 'per day', 'var(--eon-gas-standing)')}

@@ -58,6 +58,13 @@
   margin-top: 8px;
 }
 
+.proj-collecting {
+  font-size: 14px;
+  max-width: 170px;
+  margin-left: auto;
+  margin-top: 4px;
+}
+
 .hero-split {
   margin-top: 26px;
 }
@@ -133,11 +140,10 @@
   height: 88px;
 }
 
+/* A chart-style legend row (blob + muted label); wraps when the card is narrow. */
 .fuel-foot {
-  display: flex;
-  justify-content: space-between;
   margin-top: 14px;
-  font-size: 13px;
+  gap: 12px 16px;
 }
 
 /* --- Tariff + health row --- */
@@ -170,31 +176,51 @@
   margin-top: 6px;
 }
 
-.tariff-stats {
+.tariff-windows {
   display: flex;
-  gap: 34px;
-  margin-top: 20px;
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 18px;
 }
 
-.tariff-stat-value {
-  font-size: 20px;
+.tariff-window {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 20px;
+}
+
+.tariff-window-label {
+  font-size: 15px;
   font-weight: 700;
 }
 
-.tariff-stat-label {
-  font-size: 12px;
+.tariff-window-times {
+  font-size: 15px;
   color: var(--eon-on-dark-muted);
-  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
 }
 
-.tariff-note {
-  border-left: 1px solid var(--eon-dark-pill);
-  padding-left: 20px;
-}
-
-.tariff-note .accent {
+.tariff-flat-hint {
+  margin-top: 16px;
   font-size: 13px;
+  color: var(--eon-on-dark-muted);
+}
+
+/* Time-of-use tariff whose rate windows are still loading. */
+.tariff-loading-hint {
+  font-style: italic;
+  animation: tariff-loading-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes tariff-loading-pulse {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
 }
 
 /* --- Health card --- */

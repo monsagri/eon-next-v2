@@ -329,3 +329,80 @@ class TestCurrentDayRatesEvent:
         coord = _make_coordinator({meter.serial: data})
         entity = CurrentDayRatesEvent(coord, meter)
         assert entity.available is True
+
+    def test_seeds_rates_on_add(self) -> None:
+        """Reflect data already present at setup: the first refresh runs before
+        the platform is added, so _handle_coordinator_update wouldn't fire for
+        it and the schedule would otherwise be blank until the next poll."""
+        meter = _make_meter()
+        coord = _make_coordinator({meter.serial: _flat_meter_data()})
+        entity = CurrentDayRatesEvent(coord, meter)
+        assert entity._rates == []  # nothing cached yet
+        with _patch_now():
+            seeded = entity._seed_from_coordinator()
+        assert seeded is True
+        assert entity._rates
+        assert entity._tariff_code == "E-1R-NEXT-FLEX-01"
+
+    def test_seed_noop_without_data(self) -> None:
+        meter = _make_meter()
+        entity = CurrentDayRatesEvent(_make_coordinator({}), meter)
+        with _patch_now():
+            assert entity._seed_from_coordinator() is False
+        assert entity._rates == []
+
+    def test_retains_schedule_on_transient_gap(self) -> None:
+        """A momentary missing or tariff-less snapshot must not blank a good
+        schedule - the dashboard reads this entity's rates, and other sensors
+        stay correct through the same gap."""
+        meter = _make_meter()
+        coord = _make_coordinator({meter.serial: _flat_meter_data()})
+        entity = CurrentDayRatesEvent(coord, meter)
+        entity.async_write_ha_state = MagicMock()
+        entity._trigger_event = MagicMock()
+
+        with _patch_now():
+            entity._handle_coordinator_update()
+        good = entity._rates
+        assert good  # populated
+
+        # Coordinator momentarily has no data for this meter.
+        coord.data = None
+        with _patch_now():
+            entity._handle_coordinator_update()
+        assert entity._rates == good
+
+        # Data present but a tariff-less snapshot (code null, no schedule).
+        coord.data = {
+            meter.serial: {
+                "tariff_is_tou": True,
+                "tariff_rates_schedule": None,
+                "tariff_code": None,
+                "tariff_unit_rate": None,
+            }
+        }
+        with _patch_now():
+            entity._handle_coordinator_update()
+        assert entity._rates == good
+
+    def test_updates_on_real_tariff_change(self) -> None:
+        """A genuine change still produces a non-empty schedule and updates."""
+        meter = _make_meter()
+        coord = _make_coordinator({meter.serial: _flat_meter_data()})
+        entity = CurrentDayRatesEvent(coord, meter)
+        entity.async_write_ha_state = MagicMock()
+        entity._trigger_event = MagicMock()
+
+        with _patch_now():
+            entity._handle_coordinator_update()
+        first = entity._rates
+
+        changed = _flat_meter_data()
+        changed["tariff_unit_rate"] = 0.30
+        changed["tariff_code"] = "E-1R-NEXT-FLEX-02"
+        coord.data = {meter.serial: changed}
+        with _patch_now():
+            entity._handle_coordinator_update()
+        assert entity._rates != first
+        assert entity._tariff_code == "E-1R-NEXT-FLEX-02"
+        entity._trigger_event.assert_called()
