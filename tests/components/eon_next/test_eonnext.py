@@ -14,7 +14,13 @@ from custom_components.eon_next.eonnext import (
     EonNext,
     EonNextApiError,
     EonNextAuthError,
+    EonNextNotFoundError,
+    GasMeter,
     METER_TYPE_ELECTRIC,
+    METER_TYPE_GAS,
+    STANDING_CHARGES,
+    UNIT_RATES,
+    gas_m3_to_kwh,
 )
 
 _PAST_ISO = (datetime.now(tz=timezone.utc) - timedelta(days=1)).isoformat()
@@ -277,3 +283,204 @@ async def test_load_meters_skips_inactive() -> None:
     assert serials == {"ACTIVE-E", "ACTIVE-G"}
 
 
+def _account_with_gas_meter(api: EonNext, units: str | None) -> EnergyAccount:
+    account = EnergyAccount(api, "ACC-1")
+    account.meters = [GasMeter(account, "g1", "GAS-1", "9100000000", units)]
+    api.accounts = [account]
+    return account
+
+
+async def _consumption(api: EonNext, meter_type: str, serial: str) -> list[float]:
+    _seed_valid_auth(api)
+    session = _FakeSession([
+        _FakeResponse(200, {"results": [{"consumption": 1.0}, {"consumption": 0.5}]}),
+    ])
+    api._get_session = AsyncMock(return_value=session)  # type: ignore[method-assign]
+    result = await api.async_get_consumption(meter_type, "sp-1", serial, page_size=2)
+    assert result is not None
+    return [row["consumption"] for row in result["results"]]
+
+
+@pytest.mark.asyncio
+async def test_load_meters_records_gas_consumption_units() -> None:
+    api = EonNext()
+    account = EnergyAccount(api, "ACC-1")
+    api._graphql_post = AsyncMock(  # type: ignore[method-assign]
+        return_value={
+            "data": {
+                "properties": [
+                    {
+                        "electricityMeterPoints": [],
+                        "gasMeterPoints": [
+                            {
+                                "mprn": "9100000000",
+                                "meters": [
+                                    {
+                                        "id": "g1",
+                                        "serialNumber": "GAS-1",
+                                        "consumptionUnits": "m³",
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ]
+            }
+        }
+    )
+
+    await account._load_meters()
+
+    assert account.meters[0].consumption_units == "m³"
+
+
+@pytest.mark.asyncio
+async def test_gas_consumption_in_cubic_metres_is_converted_to_kwh() -> None:
+    api = EonNext()
+    _account_with_gas_meter(api, "m³")
+
+    assert await _consumption(api, METER_TYPE_GAS, "GAS-1") == [
+        gas_m3_to_kwh(1.0),
+        gas_m3_to_kwh(0.5),
+    ]
+    assert gas_m3_to_kwh(1.0) == pytest.approx(10.795, abs=0.001)
+
+
+@pytest.mark.asyncio
+async def test_gas_consumption_already_in_kwh_is_unchanged() -> None:
+    api = EonNext()
+    _account_with_gas_meter(api, "kWh")
+
+    assert await _consumption(api, METER_TYPE_GAS, "GAS-1") == [1.0, 0.5]
+
+
+@pytest.mark.asyncio
+async def test_gas_consumption_with_unknown_units_is_unchanged() -> None:
+    api = EonNext()
+    _account_with_gas_meter(api, None)
+
+    assert await _consumption(api, METER_TYPE_GAS, "GAS-1") == [1.0, 0.5]
+
+
+@pytest.mark.asyncio
+async def test_electricity_consumption_is_never_converted() -> None:
+    api = EonNext()
+    _account_with_gas_meter(api, "m³")
+
+    assert await _consumption(api, METER_TYPE_ELECTRIC, "GAS-1") == [1.0, 0.5]
+
+
+@pytest.mark.asyncio
+async def test_gas_consumption_uses_configured_calorific_value() -> None:
+    api = EonNext()
+    api.gas_calorific_value = 39.1
+    _account_with_gas_meter(api, "m³")
+
+    assert await _consumption(api, METER_TYPE_GAS, "GAS-1") == [
+        gas_m3_to_kwh(1.0, 39.1),
+        gas_m3_to_kwh(0.5, 39.1),
+    ]
+    assert gas_m3_to_kwh(1.0, 39.1) > gas_m3_to_kwh(1.0)
+
+
+def test_gas_reading_uses_configured_calorific_value() -> None:
+    api = EonNext()
+    api.gas_calorific_value = 39.1
+    account = _account_with_gas_meter(api, "m³")
+    meter = account.meters[0]
+    assert isinstance(meter, GasMeter)
+
+    assert meter.get_latest_reading_kwh(100.0) == gas_m3_to_kwh(100.0, 39.1)
+
+
+class _UrlSession:
+    """Answers GETs from a URL-to-response map and records the URLs asked for."""
+
+    def __init__(self, pages: dict[str, _FakeResponse]) -> None:
+        self._pages = pages
+        self.urls: list[str] = []
+
+    def get(self, url: str, params=None, headers=None) -> _FakeResponse:
+        self.urls.append(url)
+        return self._pages[url]
+
+
+@pytest.mark.asyncio
+async def test_tariff_rates_follow_every_page() -> None:
+    api = EonNext()
+    base = (
+        "https://api.eonnext-kraken.energy/v1/products/SAINSBURYS_STANDARD/"
+        "gas-tariffs/G-1R-SAINSBURYS_STANDARD-C/standard-unit-rates/"
+    )
+    first = f"{base}?page_size=1500"
+    second = f"{base}?page=2&page_size=1500"
+    session = _UrlSession({
+        first: _FakeResponse(200, {"next": second, "results": [{"value_inc_vat": 8.1}]}),
+        second: _FakeResponse(200, {"next": None, "results": [{"value_inc_vat": 7.5}]}),
+    })
+    api._get_session = AsyncMock(return_value=session)  # type: ignore[method-assign]
+
+    rates = await api.async_get_tariff_rates(
+        "G-1R-SAINSBURYS_STANDARD-C", UNIT_RATES
+    )
+
+    assert rates == [{"value_inc_vat": 8.1}, {"value_inc_vat": 7.5}]
+    assert session.urls == [first, second]
+
+
+@pytest.mark.asyncio
+async def test_tariff_rates_raise_on_a_server_error() -> None:
+    api = EonNext()
+    url = (
+        "https://api.eonnext-kraken.energy/v1/products/SAINSBURYS_STANDARD/"
+        "electricity-tariffs/E-1R-SAINSBURYS_STANDARD-C/standing-charges/"
+        "?page_size=1500"
+    )
+    api._get_session = AsyncMock(  # type: ignore[method-assign]
+        return_value=_UrlSession({url: _FakeResponse(503)})
+    )
+
+    with pytest.raises(EonNextApiError):
+        await api.async_get_tariff_rates(
+            "E-1R-SAINSBURYS_STANDARD-C", STANDING_CHARGES
+        )
+
+
+@pytest.mark.asyncio
+async def test_tariff_agreements_include_past_ones() -> None:
+    api = EonNext()
+    old = {"validFrom": "2022-01-01T00:00:00Z", "validTo": "2023-03-31T23:00:00Z"}
+    current = {"validFrom": "2023-03-31T23:00:00Z", "validTo": None}
+    api._graphql_post = AsyncMock(  # type: ignore[method-assign]
+        return_value={
+            "data": {
+                "properties": [{
+                    "electricityMeterPoints": [
+                        {"mpan": "MPAN", "agreements": [old, current]}
+                    ],
+                    "gasMeterPoints": [{"mprn": "MPRN", "agreements": []}],
+                }]
+            }
+        }
+    )
+
+    agreements = await api.async_get_tariff_agreements("A-1")
+
+    assert agreements == {"MPAN": [old, current], "MPRN": []}
+    query = api._graphql_post.await_args.args[1]
+    assert query.count("agreements(includeInactive: true)") == 2
+
+
+@pytest.mark.asyncio
+async def test_tariff_rates_report_a_retired_product_as_not_found() -> None:
+    api = EonNext()
+    url = (
+        "https://api.eonnext-kraken.energy/v1/products/RETIRED/"
+        "gas-tariffs/G-1R-RETIRED-C/standard-unit-rates/?page_size=1500"
+    )
+    api._get_session = AsyncMock(  # type: ignore[method-assign]
+        return_value=_UrlSession({url: _FakeResponse(404)})
+    )
+
+    with pytest.raises(EonNextNotFoundError):
+        await api.async_get_tariff_rates("G-1R-RETIRED-C", UNIT_RATES)

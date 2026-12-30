@@ -65,6 +65,34 @@ class CurrentDayRatesEvent(EonNextEventBase):
         self._tariff_code: str | None = None
 
     @callback
+    def _seed_from_coordinator(self) -> bool:
+        """Populate the cache from data already present; True when seeded.
+
+        Unlike the plain sensors (which read coordinator data live in their
+        properties), this entity caches its schedule and only recomputes it in
+        ``_handle_coordinator_update`` - which the coordinator invokes on
+        refreshes *after* the entity is added.  The config-entry first refresh
+        completes before the platform is set up, so without seeding the schedule
+        would stay blank until the next poll after every restart.
+        """
+        data = self._meter_data
+        if data is None:
+            return False
+        rates = build_day_rates(data)
+        if not rates:
+            return False
+        self._rates = rates
+        self._tariff_code = data.get("tariff_code")
+        return True
+
+    async def async_added_to_hass(self) -> None:
+        """Seed from the already-fetched data so the schedule isn't blank until
+        the first poll after a restart."""
+        await super().async_added_to_hass()
+        if self._seed_from_coordinator():
+            self.async_write_ha_state()
+
+    @callback
     def _handle_coordinator_update(self) -> None:
         """Fire rates_updated only when the schedule or tariff actually changes.
 
@@ -72,21 +100,37 @@ class CurrentDayRatesEvent(EonNextEventBase):
         time was ~48 duplicate events/day/meter written to the recorder.  The
         rate windows carry today's dates, so a midnight rollover still changes
         the output and fires exactly once.
+
+        Hold the last good schedule through transient gaps.  A refresh can
+        momentarily present no meter data (or a tariff-less snapshot) while
+        every other sensor still reads it fine; publishing an empty schedule
+        then blanks the dashboard's rate windows until the next good refresh.
+        So once we hold a schedule we keep it rather than regressing to empty
+        on a gap - a real tariff change still produces a non-empty schedule
+        (or a flat single window) and updates normally.
         """
         data = self._meter_data
-        new_rates = build_day_rates(data) if data is not None else []
-        new_code = data.get("tariff_code") if data is not None else None
+        if data is None:
+            # Transient: coordinator momentarily lacks this meter's data.
+            return
+
+        new_rates = build_day_rates(data)
+        new_code = data.get("tariff_code")
+
+        # Don't regress a good schedule to empty on a transient data gap (an
+        # empty build, or a momentarily tariff-less snapshot).
+        if self._rates and (not new_rates or new_code is None):
+            return
 
         if new_rates == self._rates and new_code == self._tariff_code:
             return
 
         self._rates = new_rates
         self._tariff_code = new_code
-        if data is not None:
-            self._trigger_event(
-                "rates_updated",
-                {"rates": self._rates, "tariff_code": self._tariff_code},
-            )
+        self._trigger_event(
+            "rates_updated",
+            {"rates": self._rates, "tariff_code": self._tariff_code},
+        )
         self.async_write_ha_state()
 
     @property

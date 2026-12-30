@@ -16,9 +16,16 @@ from .eonnext import (
     EonNextAuthError,
     GasMeter,
     METER_TYPE_GAS,
+    redact_secrets,
 )
-from .statistics import async_import_consumption_statistics
-from .tariff_helpers import cost_consumption_entries, get_current_rate
+from .const import LIVE_PAGE_SIZE
+from .statistics import (
+    async_import_consumption_statistics,
+    async_import_cost_statistics,
+    live_window_start,
+)
+from .tariff_helpers import RateLookup, cost_consumption_entries, get_current_rate
+from .unit_prices import PriceHistory, price_at
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -39,7 +46,12 @@ class EonNextCoordinator(DataUpdateCoordinator):
             update_interval=timedelta(minutes=update_interval_minutes),
         )
         self.api = api
+        self.prices = PriceHistory(api)
+        self.include_standing_charge = False
+        # Meters whose whole cost history has been repriced since setup.
+        self._costs_repriced: set[str] = set()
         self._cost_warning_logged: set[str] = set()
+        self._consumption_probed: set[str] = set()
 
     async def _async_update_data(self) -> dict[str, dict[str, Any]]:
         """Fetch data from the Eon Next API."""
@@ -156,6 +168,21 @@ class EonNextCoordinator(DataUpdateCoordinator):
                                     meter.serial,
                                     err,
                                 )
+                            await self.async_import_costs(
+                                meter, live_window_start()
+                            )
+                        elif (
+                            consumption_granularity == "day"
+                            and meter.type == METER_TYPE_GAS
+                        ):
+                            # Gas meters typically return daily totals rather
+                            # than half-hourly slots, so consumption is not
+                            # imported here (the backfill owns that).  Costs
+                            # must still be priced on every poll so the live
+                            # window stays current after the backfill finishes.
+                            await self.async_import_costs(
+                                meter, live_window_start()
+                            )
 
                     tariff = (
                         account_tariffs.get(meter.supply_point_id)
@@ -243,8 +270,9 @@ class EonNextCoordinator(DataUpdateCoordinator):
                     ):
                         yesterday_entries = self._yesterday_entries(consumption)
                         if len(yesterday_entries) >= 44:
+                            rate_lookup = await self.async_rate_lookup(meter)
                             energy_cost = cost_consumption_entries(
-                                meter_data, yesterday_entries
+                                meter_data, yesterday_entries, rate_lookup
                             )
                             if energy_cost is not None:
                                 meter_data["previous_day_cost"] = round(
@@ -363,6 +391,92 @@ class EonNextCoordinator(DataUpdateCoordinator):
 
         return data
 
+    def _find_meter(self, serial: str) -> Any | None:
+        """Return the meter object with ``serial``, or None."""
+        for account in self.api.accounts:
+            for meter in account.meters:
+                if meter.serial == serial:
+                    return meter
+        return None
+
+    async def async_rate_lookup(self, meter: Any) -> RateLookup | None:
+        """A GBP/kWh historic-rate lookup for ``meter``, or None if unavailable.
+
+        Backed by the same :class:`PriceHistory` the cost statistics use (cached
+        per supply point), so the dashboard peak/off-peak split and the Energy
+        Dashboard cost statistic price from the same true-historic rates.
+        Returns None for tariffs/periods with no published price history, so
+        callers fall back to the current-schedule approximation.
+        """
+        try:
+            prices = await self.prices.async_prices(meter)
+        except Exception as err:  # pylint: disable=broad-except
+            _LOGGER.debug(
+                "Historic prices unavailable for meter %s: %s",
+                getattr(meter, "serial", "?"),
+                err,
+            )
+            return None
+        if not prices.unit:
+            return None
+        periods = prices.unit
+        return lambda when: price_at(periods, when)
+
+    async def async_rate_lookup_for_serial(self, serial: str) -> RateLookup | None:
+        """A historic-rate lookup by meter serial (used by the WebSocket split)."""
+        meter = self._find_meter(serial)
+        return await self.async_rate_lookup(meter) if meter is not None else None
+
+    async def async_import_costs(self, meter: Any, since: datetime) -> None:
+        """Write the cost of the meter's stored consumption from ``since``."""
+        try:
+            prices = await self.prices.async_prices(meter)
+            # Reprice all history once per setup, so a changed option or a
+            # corrected price list applies to the past too.
+            repriced = meter.serial in self._costs_repriced
+            done = await async_import_cost_statistics(
+                self.hass,
+                meter.serial,
+                meter.type,
+                prices,
+                since if repriced else None,
+                include_standing_charge=self.include_standing_charge,
+            )
+            if done:
+                self._costs_repriced.add(meter.serial)
+        except EonNextAuthError:
+            raise
+        except Exception as err:  # pylint: disable=broad-except
+            _LOGGER.debug(
+                "Cost statistics import failed for meter %s: %s", meter.serial, err
+            )
+
+    async def async_reprice_costs(self, meter: Any) -> None:
+        """Reprice a meter's whole cost series over all stored consumption.
+
+        The backfill's per-chunk cost imports only price each chunk against the
+        consumption present at the time, so the stretch between the last costed
+        region and the live window can be left uncosted (with ~1p boundary
+        stubs).  Calling this once the backfill finishes a meter reprices
+        everything in a single pass (``since=None``), so a clear-and-rebuild
+        leaves complete cost without needing an integration reload.
+        """
+        try:
+            prices = await self.prices.async_prices(meter)
+            if await async_import_cost_statistics(
+                self.hass,
+                meter.serial,
+                meter.type,
+                prices,
+                None,
+                include_standing_charge=self.include_standing_charge,
+            ):
+                self._costs_repriced.add(meter.serial)
+        except EonNextAuthError:
+            raise
+        except Exception as err:  # pylint: disable=broad-except
+            _LOGGER.debug("Cost reprice failed for meter %s: %s", meter.serial, err)
+
     async def _fetch_tariff_data(self, account) -> dict[str, dict[str, Any]] | None:
         """Fetch tariff agreement data for all meter points on an account."""
         try:
@@ -396,37 +510,49 @@ class EonNextCoordinator(DataUpdateCoordinator):
     ) -> tuple[list[dict[str, Any]] | None, str | None]:
         """Fetch consumption data, preferring half-hourly granularity.
 
-        Tries half-hourly REST data first (up to 96 half-hour slots,
-        approximately two days), then falls back to daily REST data.
+        Tries half-hourly REST data first, covering the live window (local
+        midnight ``LIVE_WINDOW_DAYS`` ago until now), then falls back to daily
+        REST data.  E.ON's endpoint returns half-hourly slots when ``group_by``
+        is omitted; ``group_by=half_hour`` is rejected with HTTP 400.
 
         Returns ``(entries, granularity)`` where granularity is
         ``"half_hour"`` or ``"day"``.  Callers must not import daily-granularity
         data into external statistics: today's partial daily bucket would be
         double-counted once the half-hourly hours become available.
         """
-        # Try half-hourly data first.  Fetch a little over two full days (100
-        # slots) so that yesterday's data is always complete even when today's
-        # entries have started arriving and even on the autumn clocks-back day
-        # (50 half-hour slots), which is needed for the previous-day cost
-        # calculation.
+        # The window is aligned to local midnight so the statistics splice can
+        # replace whole days, and sized to hold it on a 25-hour DST day.  The
+        # same entries feed the daily/previous-day sensors, which need
+        # yesterday complete even once today's slots have started arriving.
         try:
             result = await self.api.async_get_consumption(
                 meter.type,
                 meter.supply_point_id,
                 meter.serial,
-                group_by="half_hour",
-                page_size=100,
+                group_by=None,
+                page_size=LIVE_PAGE_SIZE,
+                period_from=live_window_start().strftime("%Y-%m-%dT%H:%M:%SZ"),
             )
-            if result and "results" in result and len(result["results"]) > 0:
-                return result["results"], "half_hour"
+            entries = (result or {}).get("results") or []
+            if entries and self._entries_are_half_hourly(entries):
+                return entries, "half_hour"
+            if entries:
+                _LOGGER.debug(
+                    "Consumption for meter %s was not half-hourly; using daily data",
+                    meter.serial,
+                )
         except EonNextAuthError:
             raise
         except Exception as err:  # pylint: disable=broad-except
             _LOGGER.debug(
                 "REST half-hourly consumption unavailable for meter %s: %s",
                 meter.serial,
-                err,
+                redact_secrets(err),
             )
+
+        # Half-hourly data was empty or rejected.  Once per meter per run,
+        # record which request shapes E.ON accepts so the cause is visible.
+        await self._probe_half_hour_once(meter)
 
         # Fall back to daily-grouped REST data
         try:
@@ -449,6 +575,93 @@ class EonNextCoordinator(DataUpdateCoordinator):
             )
 
         return None, None
+
+    @staticmethod
+    def _entries_are_half_hourly(entries: list[dict[str, Any]]) -> bool:
+        """False when entries carry intervals longer than one half-hour.
+
+        Guards the statistics import: coarser buckets mislabelled as
+        half-hourly would be spliced in as if they were single hours.  Entries
+        without parseable interval bounds are given the benefit of the doubt.
+        """
+        for entry in entries[:3]:
+            start = dt_util.parse_datetime(str(entry.get("interval_start") or ""))
+            end = dt_util.parse_datetime(str(entry.get("interval_end") or ""))
+            if start and end and (end - start) > timedelta(minutes=31):
+                return False
+        return True
+
+    @staticmethod
+    def _describe_consumption(result: dict[str, Any] | None) -> str:
+        """One-line summary of a consumption response for the probe log."""
+        if not result:
+            return "HTTP 200 but no 'results' key"
+        entries = result.get("results") or []
+        if not entries:
+            return "HTTP 200, 0 results"
+        first, last = entries[0], entries[-1]
+        span = "span unknown"
+        start = dt_util.parse_datetime(str(first.get("interval_start") or ""))
+        end = dt_util.parse_datetime(str(first.get("interval_end") or ""))
+        if start and end:
+            span = f"interval {int((end - start).total_seconds() // 60)} min"
+        non_null = sum(1 for e in entries if e.get("consumption") is not None)
+        return (
+            f"HTTP 200, {len(entries)} results ({non_null} with a value), {span}, "
+            f"first {first.get('interval_start')}, last {last.get('interval_start')}"
+        )
+
+    async def _probe_half_hour_once(self, meter) -> None:
+        """Diagnostic: log which consumption request shapes E.ON accepts.
+
+        Runs at most once per meter per Home Assistant run, and only after the
+        half-hourly request produced no data.  Purely informational: nothing
+        from the probe feeds sensors or statistics.
+        """
+        if meter.serial in self._consumption_probed:
+            return
+        self._consumption_probed.add(meter.serial)
+
+        fmt = "%Y-%m-%dT%H:%M:%SZ"
+        period_from = dt_util.as_utc(
+            dt_util.start_of_local_day(dt_util.now().date() - timedelta(days=2))
+        ).strftime(fmt)
+        variants: list[tuple[str, dict[str, Any]]] = [
+            (
+                "no group_by + period_from (current request)",
+                {
+                    "group_by": None,
+                    "page_size": LIVE_PAGE_SIZE,
+                    "period_from": period_from,
+                },
+            ),
+            ("no group_by", {"group_by": None, "page_size": 100}),
+            (
+                "group_by=half_hour (previous request)",
+                {"group_by": "half_hour", "page_size": 100},
+            ),
+            ("group_by=hour", {"group_by": "hour", "page_size": 48}),
+        ]
+
+        lines: list[str] = []
+        for label, kwargs in variants:
+            try:
+                result = await self.api.async_get_consumption(
+                    meter.type, meter.supply_point_id, meter.serial, **kwargs
+                )
+                outcome = self._describe_consumption(result)
+            except EonNextAuthError:
+                outcome = "authentication rejected"
+            except Exception as err:  # pylint: disable=broad-except
+                outcome = redact_secrets(err)
+            lines.append(f"  - {label}: {outcome}")
+
+        _LOGGER.warning(
+            "Half-hourly consumption is unavailable for meter %s; E.ON's response "
+            "to each request shape:\n%s",
+            meter.serial,
+            "\n".join(lines),
+        )
 
     @staticmethod
     def _pence_to_pounds(value: Any) -> float | None:

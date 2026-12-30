@@ -14,9 +14,12 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    BACKFILL_HH_MAX_CHUNK_DAYS,
     CONF_BACKFILL_CHUNK_DAYS,
     CONF_BACKFILL_DELAY_SECONDS,
     CONF_BACKFILL_ENABLED,
+    CONF_BACKFILL_INCLUDE_ELECTRICITY,
+    CONF_BACKFILL_INCLUDE_GAS,
     CONF_BACKFILL_LOOKBACK_DAYS,
     CONF_BACKFILL_REBUILD_STATISTICS,
     CONF_BACKFILL_REQUESTS_PER_RUN,
@@ -24,6 +27,8 @@ from .const import (
     DEFAULT_BACKFILL_CHUNK_DAYS,
     DEFAULT_BACKFILL_DELAY_SECONDS,
     DEFAULT_BACKFILL_ENABLED,
+    DEFAULT_BACKFILL_INCLUDE_ELECTRICITY,
+    DEFAULT_BACKFILL_INCLUDE_GAS,
     DEFAULT_BACKFILL_LOOKBACK_DAYS,
     DEFAULT_BACKFILL_REBUILD_STATISTICS,
     DEFAULT_BACKFILL_REQUESTS_PER_RUN,
@@ -36,7 +41,11 @@ from .eonnext import (
     METER_TYPE_ELECTRIC,
     METER_TYPE_GAS,
 )
-from .statistics import async_import_historical_statistics, statistic_id_for_meter
+from .statistics import (
+    async_import_historical_statistics,
+    cost_statistic_id_for_meter,
+    statistic_id_for_meter,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -48,6 +57,11 @@ class MeterBackfillState(TypedDict):
 
     next_start: str
     done: bool
+    # Whether this meter's statistics have been cleared for the current backfill
+    # run (per-meter so one fuel can be re-run without disturbing the other).
+    # Read with ``.get("cleared", True)`` so pre-upgrade state is treated as
+    # already cleared and never surprise-wiped.
+    cleared: bool
 
 
 class BackfillState(TypedDict):
@@ -57,6 +71,9 @@ class BackfillState(TypedDict):
     rebuild_done: bool
     lookback_days: int
     meters: dict[str, MeterBackfillState]
+    # Last-applied per-fuel include flags, so a fuel toggled off then on again
+    # is detected as a re-run request for just that fuel.
+    include: dict[str, bool]
 
 
 class BackfillStatus(TypedDict):
@@ -189,6 +206,27 @@ class EonNextBackfillManager:
             )
         )
 
+    def _backfill_include_electricity(self) -> bool:
+        return bool(
+            self.entry.options.get(
+                CONF_BACKFILL_INCLUDE_ELECTRICITY, DEFAULT_BACKFILL_INCLUDE_ELECTRICITY
+            )
+        )
+
+    def _backfill_include_gas(self) -> bool:
+        return bool(
+            self.entry.options.get(
+                CONF_BACKFILL_INCLUDE_GAS, DEFAULT_BACKFILL_INCLUDE_GAS
+            )
+        )
+
+    def _include_flags(self) -> dict[str, bool]:
+        """Current per-fuel include flags, keyed by meter type."""
+        return {
+            METER_TYPE_ELECTRIC: self._backfill_include_electricity(),
+            METER_TYPE_GAS: self._backfill_include_gas(),
+        }
+
     async def _ensure_state_loaded(self) -> None:
         if self._state is not None:
             return
@@ -199,7 +237,15 @@ class EonNextBackfillManager:
             "rebuild_done": bool(loaded.get("rebuild_done", False)) if loaded else False,
             "lookback_days": int(loaded.get("lookback_days", 0)) if loaded else 0,
             "meters": dict(loaded.get("meters", {})) if loaded else {},
+            "include": dict(loaded.get("include", {})) if loaded else {},
         }
+        # Migrate pre-per-fuel state: a meter saved without a per-meter
+        # ``cleared`` flag inherits the old global ``rebuild_done`` value, so
+        # upgrading preserves whether its statistics were already cleared and
+        # never re-wipes an established series.
+        rebuild_done = self._state["rebuild_done"]
+        for meter_state in self._state["meters"].values():
+            meter_state.setdefault("cleared", rebuild_done)
 
     async def _save_state(self) -> None:
         if self._state is None:
@@ -208,10 +254,16 @@ class EonNextBackfillManager:
         self._notify_listeners()
 
     def _eligible_meters(self) -> list[Any]:
+        include = self._include_flags()
         meters: list[Any] = []
         for account in self.api.accounts:
             for meter in account.meters:
                 if meter.type not in (METER_TYPE_GAS, METER_TYPE_ELECTRIC):
+                    continue
+                # Per-fuel include switches: an excluded fuel's meters are never
+                # initialised, cleared, processed or shown, so the other fuel's
+                # statistics are left completely untouched.
+                if not include.get(meter.type, True):
                     continue
                 if not meter.serial or not meter.supply_point_id:
                     continue
@@ -230,6 +282,102 @@ class EonNextBackfillManager:
             dt_util.as_utc(dt_util.start_of_local_day(day))
             .strftime("%Y-%m-%dT%H:%M:%SZ")
         )
+
+    def _meter_is_tou(self, meter: Any) -> bool:
+        """Whether this meter is on a time-of-use tariff.
+
+        Read from the coordinator's latest snapshot (keyed by meter serial).
+        Time-of-use meters are backfilled at half-hourly resolution so historic
+        days can be split into peak/off-peak; flat-rate meters stay on cheaper
+        daily buckets.  Defaults to False when the snapshot is missing, so a
+        meter never upgrades to the heavier fetch on incomplete data.
+        """
+        data = getattr(self.coordinator, "data", None) or {}
+        meter_data = data.get(meter.serial) or {}
+        return bool(meter_data.get("tariff_is_tou", False))
+
+    @staticmethod
+    def _entries_are_half_hourly(entries: list[dict[str, Any]]) -> bool:
+        """False when entries carry intervals longer than one half-hour.
+
+        E.ON only holds half-hourly data back to the smart meter's install, so a
+        half-hourly request for older history returns daily (or empty) buckets;
+        this lets the backfill fall back to a daily import for those chunks.
+        Entries without parseable bounds are given the benefit of the doubt.
+        """
+        for entry in entries[:3]:
+            start = dt_util.parse_datetime(str(entry.get("interval_start") or ""))
+            end = dt_util.parse_datetime(str(entry.get("interval_end") or ""))
+            if start and end and (end - start) > timedelta(minutes=31):
+                return False
+        return True
+
+    async def _fetch_chunk(
+        self,
+        meter: Any,
+        start_date: date,
+        end_date: date,
+        *,
+        half_hourly: bool,
+    ) -> list[dict[str, Any]]:
+        """Fetch one consumption chunk, half-hourly or daily.
+
+        Half-hourly asks for the window with ``group_by`` omitted (E.ON rejects
+        ``group_by=half_hour``); daily uses ``group_by=day``.  Returns the raw
+        results list (possibly empty).  Raises :class:`EonNextApiError` on
+        transport failure so the caller can leave the cursor for a retry.
+        """
+        # The consumption endpoint omits the bucket whose interval_start equals
+        # period_from, so a chunk's first day (daily) or first 00:00-00:30 slot
+        # (half-hourly) was being dropped - every Nth day on an N-day daily
+        # chunk.  Start the window one day earlier so the wanted range sits
+        # strictly inside it; the extra leading day overlaps the previous chunk
+        # and is overwritten idempotently by the hour-keyed merge.  page_size
+        # carries headroom so that extra day never truncates the oldest wanted
+        # bucket under the API's newest-first ordering.
+        period_from = self._utc_boundary_iso(start_date - timedelta(days=1))
+        period_to = self._utc_boundary_iso(end_date + timedelta(days=1))
+        day_count = (end_date - start_date).days + 1
+        if half_hourly:
+            # ~48 slots/day; +1 day for the widened window, +48 for a 25h DST day.
+            page_size = (day_count + 1) * 48 + 48
+            group_by = None
+        else:
+            # +2 for the widened leading day and an inclusive upper boundary.
+            page_size = day_count + 2
+            group_by = "day"
+        result = await self.api.async_get_consumption(
+            meter.type,
+            meter.supply_point_id,
+            meter.serial,
+            group_by=group_by,
+            page_size=page_size,
+            period_from=period_from,
+            period_to=period_to,
+        )
+        return (result or {}).get("results") or []
+
+    @staticmethod
+    def _missing_daily_days(
+        consumption: list[dict[str, Any]], start_date: date, end_date: date
+    ) -> list[date]:
+        """Local days in [start, end] for which no daily bucket was returned.
+
+        A safety net: after widening the request window a complete chunk should
+        cover every day, so any remaining gap means the API withheld data for a
+        day and is worth flagging rather than silently importing a hole.
+        """
+        present: set[date] = set()
+        for row in consumption:
+            parsed = dt_util.parse_datetime(str(row.get("interval_start") or ""))
+            if parsed is not None:
+                present.add(dt_util.as_local(parsed).date())
+        span = (end_date - start_date).days + 1
+        return [
+            day
+            for i in range(span)
+            if (day := start_date + timedelta(days=i)) not in present
+        ]
 
     async def _wait_or_stop(self, seconds: int) -> bool:
         try:
@@ -340,15 +488,17 @@ class EonNextBackfillManager:
         today = dt_util.now().date()
         start = today - timedelta(days=lookback_days - 1)
         stored_lookback = int(self._state["lookback_days"])
+        include_now = self._include_flags()
+
+        def fresh() -> MeterBackfillState:
+            return {"next_start": start.isoformat(), "done": False, "cleared": False}
 
         if not self._state["initialized"]:
             self._state["initialized"] = True
             self._state["rebuild_done"] = False
             self._state["lookback_days"] = lookback_days
-            self._state["meters"] = {
-                meter.serial: {"next_start": start.isoformat(), "done": False}
-                for meter in meters
-            }
+            self._state["include"] = include_now
+            self._state["meters"] = {meter.serial: fresh() for meter in meters}
             await self._save_state()
             _LOGGER.debug(
                 "Initialized historical backfill progress from %s (%d days)",
@@ -365,11 +515,9 @@ class EonNextBackfillManager:
             # destroy already-imported history the user asked to keep.
             self._state["lookback_days"] = lookback_days
             self._state["rebuild_done"] = False
+            self._state["include"] = include_now
             for meter in meters:
-                self._state["meters"][meter.serial] = {
-                    "next_start": start.isoformat(),
-                    "done": False,
-                }
+                self._state["meters"][meter.serial] = fresh()
             await self._save_state()
             _LOGGER.debug(
                 "Extended historical backfill window to %d days (from %s)",
@@ -385,13 +533,30 @@ class EonNextBackfillManager:
             self._state["lookback_days"] = lookback_days
             changed = True
 
+        # Re-inclusion: a fuel toggled off and then back on is a request to
+        # re-run just that fuel - reset its meters (so its stats are re-cleared
+        # and re-imported) while the other fuel is left exactly as it was.  A
+        # fuel that was already on, or that has no prior snapshot (pre-upgrade
+        # state), is never reset, so upgrades don't surprise-wipe anyone.
+        include_prev = self._state.get("include") or {}
+        reinstated = {
+            fuel
+            for fuel, on in include_now.items()
+            if on and include_prev.get(fuel, True) is False
+        }
+        if include_prev != include_now:
+            self._state["include"] = include_now
+            changed = True
+        for meter in meters:
+            if meter.type in reinstated:
+                self._state["meters"][meter.serial] = fresh()
+                self._state["rebuild_done"] = False
+                changed = True
+
         for meter in meters:
             if meter.serial in self._state["meters"]:
                 continue
-            self._state["meters"][meter.serial] = {
-                "next_start": start.isoformat(),
-                "done": False,
-            }
+            self._state["meters"][meter.serial] = fresh()
             changed = True
         if changed:
             await self._save_state()
@@ -399,49 +564,73 @@ class EonNextBackfillManager:
     async def _clear_existing_statistics(self, meters: list[Any]) -> None:
         if self._state is None:
             return
+
+        meter_states = self._state["meters"]
+
         if not self._backfill_rebuild_statistics():
+            # Not clearing: mark eligible meters cleared so they are not retried,
+            # and note the run won't wipe pre-existing statistics.
+            changed = False
+            for meter in meters:
+                state = meter_states.get(meter.serial)
+                if state is not None and not state.get("cleared", True):
+                    state["cleared"] = True
+                    changed = True
+            if not self._state["rebuild_done"]:
+                self._state["rebuild_done"] = True
+                changed = True
+                _LOGGER.info(
+                    "Historical backfill is running without clearing existing "
+                    "statistics; results may be partial if prior statistics "
+                    "already exist"
+                )
+            if changed:
+                await self._save_state()
+            return
+
+        # Clear only the meters not yet cleared for this run, so re-running a
+        # single fuel never touches the other fuel's statistics.
+        to_clear = [
+            meter
+            for meter in meters
+            if not meter_states.get(meter.serial, {}).get("cleared", True)
+        ]
+        if not to_clear:
             if not self._state["rebuild_done"]:
                 self._state["rebuild_done"] = True
                 await self._save_state()
-                _LOGGER.info(
-                    "Historical backfill is running without clearing existing statistics; "
-                    "results may be partial if prior statistics already exist"
-                )
-            return
-        if self._state["rebuild_done"]:
             return
 
         statistic_ids = [
             statistic_id
-            for statistic_id in (
-                statistic_id_for_meter(meter.serial, meter.type) for meter in meters
-            )
-            if statistic_id is not None
+            for meter in to_clear
+            for build_id in (statistic_id_for_meter, cost_statistic_id_for_meter)
+            if (statistic_id := build_id(meter.serial, meter.type)) is not None
         ]
-        if not statistic_ids:
-            self._state["rebuild_done"] = True
-            await self._save_state()
-            return
+        if statistic_ids:
+            done = asyncio.Event()
+            # The recorder calls ``on_done`` from the recorder thread;
+            # ``Event.set`` is not thread-safe, so hop back onto the event loop
+            # to wake the waiter promptly instead of appearing to time out.
+            get_instance(self.hass).async_clear_statistics(
+                statistic_ids,
+                on_done=lambda: self.hass.loop.call_soon_threadsafe(done.set),
+            )
+            try:
+                await asyncio.wait_for(done.wait(), timeout=120)
+            except asyncio.TimeoutError:
+                _LOGGER.warning(
+                    "Timed out waiting for recorder statistics clear to complete"
+                )
+            _LOGGER.info(
+                "Cleared %d statistics IDs before historical backfill rebuild",
+                len(statistic_ids),
+            )
 
-        done = asyncio.Event()
-        # The recorder calls ``on_done`` from the recorder thread; ``Event.set``
-        # is not thread-safe, so hop back onto the event loop to wake the waiter
-        # promptly instead of appearing to time out.
-        get_instance(self.hass).async_clear_statistics(
-            statistic_ids,
-            on_done=lambda: self.hass.loop.call_soon_threadsafe(done.set),
-        )
-        try:
-            await asyncio.wait_for(done.wait(), timeout=120)
-        except asyncio.TimeoutError:
-            _LOGGER.warning("Timed out waiting for recorder statistics clear to complete")
-
+        for meter in to_clear:
+            meter_states[meter.serial]["cleared"] = True
         self._state["rebuild_done"] = True
         await self._save_state()
-        _LOGGER.info(
-            "Cleared %d statistics IDs before historical backfill rebuild",
-            len(statistic_ids),
-        )
 
     async def _run_backfill_cycle(self) -> None:
         if self._state is None or not self._backfill_enabled():
@@ -479,9 +668,11 @@ class EonNextBackfillManager:
                 # daily bucket would be double-counted once half-hours arrive.
                 yesterday = today - timedelta(days=1)
 
+                # In practice init seeds every eligible meter, so the default
+                # is a type-complete fallback that is never actually used.
                 meter_state = self._state["meters"].setdefault(
                     meter.serial,
-                    {"next_start": today.isoformat(), "done": False},
+                    {"next_start": today.isoformat(), "done": False, "cleared": True},
                 )
                 if meter_state["done"]:
                     continue
@@ -496,20 +687,31 @@ class EonNextBackfillManager:
                     await self._save_state()
                     continue
 
-                end_date = min(start_date + timedelta(days=chunk_days - 1), yesterday)
-                period_from = self._utc_boundary_iso(start_date)
-                period_to = self._utc_boundary_iso(end_date + timedelta(days=1))
-                day_count = (end_date - start_date).days + 1
+                # Time-of-use meters are fetched half-hourly so historic days
+                # can be split into peak/off-peak; the chunk span is capped to
+                # keep the half-hourly page_size under E.ON's limit.  Flat-rate
+                # meters stay on cheaper daily buckets.
+                is_tou = self._meter_is_tou(meter)
+                span = (
+                    min(chunk_days, BACKFILL_HH_MAX_CHUNK_DAYS) if is_tou else chunk_days
+                )
+                end_date = min(start_date + timedelta(days=span - 1), yesterday)
                 try:
-                    result = await self.api.async_get_consumption(
-                        meter.type,
-                        meter.supply_point_id,
-                        meter.serial,
-                        group_by="day",
-                        page_size=day_count,
-                        period_from=period_from,
-                        period_to=period_to,
+                    consumption = await self._fetch_chunk(
+                        meter, start_date, end_date, half_hourly=is_tou
                     )
+                    half_hourly = (
+                        is_tou
+                        and bool(consumption)
+                        and self._entries_are_half_hourly(consumption)
+                    )
+                    if is_tou and not half_hourly:
+                        # E.ON holds no half-hourly data this far back (or none
+                        # at all): fall back to a daily import for this chunk so
+                        # TOU meters still backfill fully, just without a split.
+                        consumption = await self._fetch_chunk(
+                            meter, start_date, end_date, half_hourly=False
+                        )
                 except EonNextApiError as err:
                     # Transport/server error: leave the cursor untouched so this
                     # chunk is retried next cycle instead of leaving a permanent
@@ -524,22 +726,48 @@ class EonNextBackfillManager:
                     requests_remaining -= 1
                     continue
 
-                consumption = result.get("results") if result else None
                 if consumption:
-                    # Backfill fetches daily buckets; flag it so a day the
-                    # coordinator already imported at half-hourly resolution is
-                    # not double-counted when the cursor reaches yesterday.
+                    if not half_hourly and (
+                        gaps := self._missing_daily_days(
+                            consumption, start_date, end_date
+                        )
+                    ):
+                        _LOGGER.warning(
+                            "Daily backfill for meter %s got no data for %d day(s) "
+                            "in %s→%s: %s",
+                            meter.serial,
+                            len(gaps),
+                            start_date,
+                            end_date,
+                            ", ".join(d.isoformat() for d in gaps),
+                        )
+                    # Half-hourly buckets are imported as hourly rows (splittable
+                    # by time-of-use); supersede any lone daily bucket a prior
+                    # flat-rate backfill left on the same day.  Daily buckets are
+                    # flagged so a day the coordinator already imported at
+                    # half-hourly resolution is not double-counted.
                     await async_import_historical_statistics(
                         self.hass,
                         meter.serial,
                         meter.type,
                         consumption,
-                        daily_granularity=True,
+                        daily_granularity=not half_hourly,
+                        supersede_daily_buckets=half_hourly,
                     )
 
                 meter_state["next_start"] = (end_date + timedelta(days=1)).isoformat()
                 meter_state["done"] = end_date >= yesterday
                 await self._save_state()
+                if meter_state["done"]:
+                    # This meter's history is now complete: price its whole cost
+                    # series in one pass over the now-complete consumption.  We
+                    # deliberately do NOT price per chunk as we go - an
+                    # incremental cost pass only sees the consumption present at
+                    # the time, so it leaves the stretch between the last costed
+                    # region and the live window uncosted (with ~1p boundary
+                    # stubs).  One reprice at completion fills it correctly, and
+                    # fires once (the next cycle skips a done meter).
+                    await self.coordinator.async_reprice_costs(meter)
                 made_progress = True
                 progressed_this_pass = True
                 requests_remaining -= 1

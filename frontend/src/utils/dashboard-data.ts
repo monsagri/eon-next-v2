@@ -13,8 +13,46 @@
  * approximation). Callers surface a footnote where that matters.
  */
 
-import type { ConsumptionHistoryEntry } from '../api'
+import type { BackfillStatusResponse, ConsumptionHistoryEntry } from '../api'
 import type { DashboardSummary, HassEntity, HomeAssistant, MeterSummary } from '../types'
+
+/** Backfill progress weighted by days across all meters (not meter count). */
+export interface BackfillProgress {
+  doneDays: number
+  totalDays: number
+  /** Day-weighted percent (0-100), or null when it can't be determined. */
+  pct: number | null
+}
+
+/**
+ * Backfill progress as `sum(days_completed) / sum(days_completed + days_remaining)`
+ * across every meter, so two meters at 12/40 and 10/40 days read as 22/80 = 28%
+ * rather than "0 of 2 meters complete". Falls back to the meter-count ratio, then
+ * null, when per-meter day counts are unavailable.
+ *
+ * A finished meter counts as fully done even though `days_completed` stops a day
+ * or two short of the lookback: the backfill never fetches today (the live path
+ * owns it), and some meters have less history than the lookback, so those days
+ * are not a gap. Without this a completed backfill would read e.g. 78/80.
+ */
+export function backfillProgress(
+  status: BackfillStatusResponse | null | undefined
+): BackfillProgress {
+  let doneDays = 0
+  let totalDays = 0
+  for (const m of status?.meters ?? []) {
+    const meterTotal = Math.max(0, (m.days_completed ?? 0) + (m.days_remaining ?? 0))
+    doneDays += m.done ? meterTotal : Math.max(0, m.days_completed ?? 0)
+    totalDays += meterTotal
+  }
+  let pct: number | null = null
+  if (totalDays > 0) {
+    pct = Math.round((doneDays / totalDays) * 100)
+  } else if (status && status.total_meters > 0) {
+    pct = Math.round((status.completed_meters / status.total_meters) * 100)
+  }
+  return { doneDays, totalDays, pct }
+}
 
 export type FuelKind = 'electricity' | 'gas'
 
@@ -28,6 +66,24 @@ export interface StackedBar {
   standCost: number
   /** No reading received for this day yet - rendered as a shaded placeholder. */
   missing?: boolean
+  /**
+   * Time-of-use split: when set, the usage segment is drawn as off-peak
+   * (bottom) + peak (top) instead of a single block. Present only for TOU
+   * tariffs on days with half-hourly data; absent days render a single bar.
+   */
+  splitAvailable?: boolean
+  offpeakPct?: number
+  peakPct?: number
+  offpeakCost?: number
+  peakCost?: number
+  /**
+   * Monthly bars only: usage on days with no time-of-use split (older days with
+   * a daily total only), priced at the flat rate. Drawn as a third, plainly
+   * coloured segment between peak and off-peak so a month that mixes split and
+   * unsplit days still totals correctly. Zero/absent when every day split.
+   */
+  plainPct?: number
+  plainCost?: number
 }
 
 /** Rate window read from a `*_unit_rate` sensor's attributes. */
@@ -217,6 +273,67 @@ export function readDayRates(
   return out
 }
 
+/**
+ * Derive a single peak and off-peak unit rate (£/kWh) from today's rate windows.
+ * Off-peak is the cheapest off-peak window, peak the dearest peak window, so a
+ * two-tier tariff resolves to its two rates and a multi-tier one to its extremes.
+ */
+export function splitDayRates(rates: DayRate[]): {
+  peak: number | null
+  offPeak: number | null
+} {
+  let peak: number | null = null
+  let offPeak: number | null = null
+  for (const w of rates) {
+    if (!Number.isFinite(w.rate)) continue
+    if (w.isOffPeak) {
+      offPeak = offPeak === null ? w.rate : Math.min(offPeak, w.rate)
+    } else {
+      peak = peak === null ? w.rate : Math.max(peak, w.rate)
+    }
+  }
+  return { peak, offPeak }
+}
+
+/** Today's schedule summarised as off-peak and peak time ranges (local time). */
+export interface RateWindowsSummary {
+  offPeak: string[]
+  peak: string[]
+}
+
+/**
+ * Collapse today's rate windows into off-peak and peak time ranges, merging
+ * adjacent windows of the same kind. Times are local `HH:MM`; a window ending
+ * at midnight shows as `24:00`. Empty arrays when there are no rates.
+ */
+export function summariseRateWindows(rates: DayRate[]): RateWindowsSummary {
+  const merged: { offPeak: boolean; start: string; end: string }[] = []
+  for (const w of rates) {
+    const last = merged[merged.length - 1]
+    if (last && last.offPeak === w.isOffPeak) {
+      last.end = w.end
+    } else {
+      merged.push({ offPeak: w.isOffPeak, start: w.start, end: w.end })
+    }
+  }
+
+  const fmt = (iso: string, isEnd: boolean): string => {
+    const d = new Date(iso)
+    if (isNaN(d.getTime())) return ''
+    const h = d.getHours()
+    const m = d.getMinutes()
+    if (isEnd && h === 0 && m === 0) return '24:00'
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
+  }
+
+  const out: RateWindowsSummary = { offPeak: [], peak: [] }
+  for (const w of merged) {
+    const range = `${fmt(w.start, false)}–${fmt(w.end, true)}`
+    ;(w.offPeak ? out.offPeak : out.peak).push(range)
+  }
+  return out
+}
+
 /** Whether a meter is on a time-of-use tariff (has an off-peak binary sensor). */
 export function isTimeOfUse(
   hass: HomeAssistant | undefined,
@@ -286,12 +403,24 @@ export function toStackedBars(
   const r = rate ?? 0
   const stand = standingPerDay ?? 0
 
-  const computed = entries.map((e) => ({
-    date: e.date,
-    usageCost: Math.max(0, e.consumption) * r,
-    standCost: stand,
-    missing: e.missing === true
-  }))
+  const computed = entries.map((e) => {
+    // Prefer the backend's time-of-use split (actual per-slot cost) over the
+    // flat-rate approximation when it is available for this day.
+    const split =
+      e.split_available === true && e.peak_cost != null && e.offpeak_cost != null
+    const offpeakCost = split ? Math.max(0, e.offpeak_cost as number) : 0
+    const peakCost = split ? Math.max(0, e.peak_cost as number) : 0
+    const usageCost = split ? offpeakCost + peakCost : Math.max(0, e.consumption) * r
+    return {
+      date: e.date,
+      usageCost,
+      offpeakCost,
+      peakCost,
+      split,
+      standCost: stand,
+      missing: e.missing === true
+    }
+  })
 
   const max = Math.max(0.0001, ...computed.map((c) => c.usageCost + c.standCost))
 
@@ -300,15 +429,61 @@ export function toStackedBars(
     standPct: (c.standCost / max) * 100,
     usageCost: c.usageCost,
     standCost: c.standCost,
+    splitAvailable: c.split,
+    offpeakPct: c.split ? (c.offpeakCost / max) * 100 : undefined,
+    peakPct: c.split ? (c.peakCost / max) * 100 : undefined,
+    offpeakCost: c.split ? c.offpeakCost : undefined,
+    peakCost: c.split ? c.peakCost : undefined,
     missing: c.missing,
     label: barLabel(c.date, i, entries.length, totalDays, locale)
   }))
+}
+
+/** Aggregated peak/off-peak usage and spend across the days that carry a split. */
+export interface SplitSummary {
+  days: number
+  offpeakKwh: number
+  peakKwh: number
+  offpeakCost: number
+  peakCost: number
+}
+
+/**
+ * Sum the peak/off-peak breakdown over every entry that has one. Returns null
+ * when no day carries a split (flat-rate tariff, gas, or no half-hourly data),
+ * so the caller can hide the summary entirely.
+ */
+export function summariseSplit(entries: ConsumptionHistoryEntry[]): SplitSummary | null {
+  const s: SplitSummary = {
+    days: 0,
+    offpeakKwh: 0,
+    peakKwh: 0,
+    offpeakCost: 0,
+    peakCost: 0
+  }
+  for (const e of entries) {
+    if (e.split_available !== true || e.peak_cost == null || e.offpeak_cost == null) {
+      continue
+    }
+    s.days += 1
+    s.offpeakKwh += Math.max(0, e.offpeak_kwh ?? 0)
+    s.peakKwh += Math.max(0, e.peak_kwh ?? 0)
+    s.offpeakCost += Math.max(0, e.offpeak_cost)
+    s.peakCost += Math.max(0, e.peak_cost)
+  }
+  return s.days > 0 ? s : null
 }
 
 /**
  * Aggregate daily entries into monthly buckets for the 1-year view, so the
  * standing charge scales with the days in each month and the stack stays
  * proportional.
+ *
+ * Carries the time-of-use split forward: days that have a peak/off-peak
+ * breakdown contribute their actual off-peak and peak cost, and days without
+ * one (older daily-only days) contribute a flat-rate "plain" remainder. A month
+ * that has at least one split day draws three usage sub-segments (off-peak,
+ * peak, plain); a month with none stays a single usage block.
  */
 export function toMonthlyStackedBars(
   entries: ConsumptionHistoryEntry[],
@@ -319,35 +494,60 @@ export function toMonthlyStackedBars(
   const r = rate ?? 0
   const stand = standingPerDay ?? 0
 
-  const buckets = new Map<
-    string,
-    { kwh: number; days: number; realDays: number; date: Date }
-  >()
+  interface Bucket {
+    plainKwh: number // kWh on days with no split, priced at the flat rate
+    offpeakCost: number
+    peakCost: number
+    splitDays: number
+    days: number
+    realDays: number
+    date: Date
+  }
+  const buckets = new Map<string, Bucket>()
   for (const e of entries) {
     const d = new Date(`${e.date}T00:00:00`)
     if (isNaN(d.getTime())) continue
     const key = `${d.getFullYear()}-${d.getMonth()}`
-    const bucket = buckets.get(key) ?? {
-      kwh: 0,
-      days: 0,
-      realDays: 0,
-      date: new Date(d.getFullYear(), d.getMonth(), 1)
-    }
-    bucket.kwh += Math.max(0, e.consumption)
+    const bucket =
+      buckets.get(key) ??
+      ({
+        plainKwh: 0,
+        offpeakCost: 0,
+        peakCost: 0,
+        splitDays: 0,
+        days: 0,
+        realDays: 0,
+        date: new Date(d.getFullYear(), d.getMonth(), 1)
+      } satisfies Bucket)
     bucket.days += 1
     if (e.missing !== true) bucket.realDays += 1
+    if (e.split_available === true && e.peak_cost != null && e.offpeak_cost != null) {
+      bucket.offpeakCost += Math.max(0, e.offpeak_cost)
+      bucket.peakCost += Math.max(0, e.peak_cost)
+      bucket.splitDays += 1
+    } else {
+      bucket.plainKwh += Math.max(0, e.consumption)
+    }
     buckets.set(key, bucket)
   }
 
   const ordered = [...buckets.values()].sort(
     (a, b) => a.date.getTime() - b.date.getTime()
   )
-  const computed = ordered.map((b) => ({
-    date: b.date,
-    usageCost: b.kwh * r,
-    standCost: b.days * stand,
-    missing: b.realDays === 0
-  }))
+  const computed = ordered.map((b) => {
+    const plainCost = b.plainKwh * r
+    const split = b.splitDays > 0
+    return {
+      date: b.date,
+      offpeakCost: b.offpeakCost,
+      peakCost: b.peakCost,
+      plainCost,
+      usageCost: b.offpeakCost + b.peakCost + plainCost,
+      standCost: b.days * stand,
+      split,
+      missing: b.realDays === 0
+    }
+  })
   const max = Math.max(0.0001, ...computed.map((c) => c.usageCost + c.standCost))
 
   return computed.map((c) => ({
@@ -355,6 +555,13 @@ export function toMonthlyStackedBars(
     standPct: (c.standCost / max) * 100,
     usageCost: c.usageCost,
     standCost: c.standCost,
+    splitAvailable: c.split,
+    offpeakPct: c.split ? (c.offpeakCost / max) * 100 : undefined,
+    peakPct: c.split ? (c.peakCost / max) * 100 : undefined,
+    plainPct: c.split ? (c.plainCost / max) * 100 : undefined,
+    offpeakCost: c.split ? c.offpeakCost : undefined,
+    peakCost: c.split ? c.peakCost : undefined,
+    plainCost: c.split ? c.plainCost : undefined,
     missing: c.missing,
     label: c.date.toLocaleDateString(locale, { month: 'narrow' })
   }))
@@ -382,8 +589,24 @@ function barLabel(
 
 // --- Month-to-date / projection ---------------------------------------------
 
+/**
+ * The usage cost of one day: the backend's actual off-peak + peak cost when a
+ * time-of-use split is available for that day, otherwise flat consumption ×
+ * rate. This keeps month totals consistent with the per-day peak/off-peak bars
+ * instead of pricing every kWh at a single (peak/averaged) rate.
+ */
+function entryUsageCost(e: ConsumptionHistoryEntry, rate: number): number {
+  if (e.split_available === true && e.peak_cost != null && e.offpeak_cost != null) {
+    return Math.max(0, e.offpeak_cost) + Math.max(0, e.peak_cost)
+  }
+  return Math.max(0, e.consumption) * rate
+}
+
 export interface MonthCost {
-  /** Cost so far this calendar month (usage × current rate + standing/day). */
+  /**
+   * Cost so far this calendar month: each day's time-of-use split cost when
+   * available (else usage × current rate), plus the standing charge per day.
+   */
   monthToDate: number
   /** Days of the current month with data. */
   daysWithData: number
@@ -417,7 +640,7 @@ export function computeMonthCost(
   for (const e of entries) {
     const d = new Date(`${e.date}T00:00:00`)
     if (isNaN(d.getTime())) continue
-    const cost = Math.max(0, e.consumption) * r + stand
+    const cost = entryUsageCost(e, r) + stand
     if (d.getFullYear() === curYear && d.getMonth() === curMonth) {
       mtd += cost
       mtdDays++
@@ -439,6 +662,13 @@ export interface MonthSplit {
   standing: number
   total: number
   days: number
+  /**
+   * Days this month with *actual* consumption data (not gap-filled). E.ON's
+   * usage lags 1-2 days, so the latest calendar days are often still missing;
+   * the projection divides by this, not calendar days, so a lagged run-rate
+   * isn't dragged toward zero.
+   */
+  usageDays: number
 }
 
 /** Split this calendar month's cost into usage vs standing charge for one meter. */
@@ -456,29 +686,50 @@ export function computeMonthSplit(
   let usage = 0
   let standing = 0
   let days = 0
+  let usageDays = 0
   for (const e of entries) {
     const d = new Date(`${e.date}T00:00:00`)
     if (isNaN(d.getTime())) continue
     if (d.getFullYear() === curYear && d.getMonth() === curMonth) {
-      usage += Math.max(0, e.consumption) * r
+      usage += entryUsageCost(e, r)
       standing += stand
       days++
+      if (!e.missing) usageDays++
     }
   }
   return {
     usage: round2(usage),
     standing: round2(standing),
     total: round2(usage + standing),
-    days
+    days,
+    usageDays
   }
 }
 
-/** Straight-line projection of a month's spend from the run-rate so far. */
-export function projectMonth(monthToDate: number, now: Date): number {
-  const daysElapsed = now.getDate()
+/**
+ * Fewer days of real usage than this leaves the month-to-date run-rate too
+ * noisy (or, on day 1-2 with the usual data lag, effectively zero) to project
+ * from - the projection is suppressed until there are at least this many.
+ */
+export const MIN_PROJECTION_DAYS = 3
+
+/**
+ * Straight-line projection of a month's spend. Usage is extrapolated from the
+ * run-rate over days that actually have data (not calendar days - the latest
+ * days usually lag); the standing charge is applied across the whole month.
+ * Returns null when there isn't yet enough real data to project meaningfully.
+ */
+export function projectMonth(
+  monthUsage: number,
+  usageDays: number,
+  standingPerDay: number | null | undefined,
+  now: Date
+): number | null {
+  if (usageDays < MIN_PROJECTION_DAYS) return null
   const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate()
-  if (daysElapsed <= 0) return monthToDate
-  return round2((monthToDate / daysElapsed) * daysInMonth)
+  const projectedUsage = (monthUsage / usageDays) * daysInMonth
+  const projectedStanding = Math.max(0, standingPerDay ?? 0) * daysInMonth
+  return round2(projectedUsage + projectedStanding)
 }
 
 export function round2(value: number): number {

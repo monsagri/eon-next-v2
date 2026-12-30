@@ -2,7 +2,192 @@
 
 All notable changes to this project will be documented in this file.
 
-This project is a fork of [madmachinations/eon-next-v2](https://github.com/madmachinations/eon-next-v2), maintained by [@monsagri](https://github.com/monsagri).
+This project is a fork of [monsagri/eon-next-v2](https://github.com/monsagri/eon-next-v2/) which it itself a fork of [madmachinations/eon-next-v2](https://github.com/madmachinations/eon-next-v2). Much appreciation to those who worked on all of this before us.
+
+## [2.7.1](https://github.com/TobySmithRM/eon-next-v2/compare/v2.7.0...v2.7.1) (2026-12-14)
+
+**Three bug fixes** — no new features, no breaking changes, no migration needed.
+
+### Historical costs go to £0.00 after switching to a fixed-rate tariff
+
+If you moved from a variable tariff (such as Next Flex) to a fixed-rate product like **Next Smart Saver**, your pre-switch electricity and gas costs would appear as £0.00 in the Energy Dashboard, even though the usage readings were correct.
+
+The cause: fixed-rate tariffs publish their rates without a payment-method label (Direct Debit, pay-on-bill, etc.), and the integration was applying that "no label" rule globally to your entire history, silently excluding all historical Direct Debit rates.
+
+The fix resolves the payment method separately for each tariff agreement — your Smart Saver period uses its single rate directly, and your historical Next Flex period still picks the correct Direct Debit rate. No manual backfill is needed: on the next HA restart after updating, the integration automatically reprices all stored consumption.
+
+Thanks to [@nyitrai87](https://github.com/nyitrai87) for the detailed report and exact API payloads that made this straightforward to diagnose.
+
+### "Per day" figure in the overview card was understated
+
+The **"about £X a day"** line under the month-to-date total was dividing by calendar days, but E.ON's usage data typically lags 1–2 days. So on day 14 of the month with only 11 days of confirmed readings, the figure was based on 11 days of usage spread over 14 — reading lower than your real daily rate.
+
+The figure now uses the same run-rate logic as the month projection: usage is averaged over confirmed reading days, with the daily standing charge added separately.
+
+### "X days in" relabelled to "X days of readings"
+
+Alongside the per-day rate fix, the label now reads **"X days of readings"** and counts only the days E.ON has confirmed data for — making clear that the figures reflect actual readings, not the full calendar span.
+
+
+## [2.7.0](https://github.com/TobySmithRM/eon-next-v2/compare/v2.6.0...v2.7.0) (2026-12-11)
+
+
+### Features
+
+* **statistics:** add gas cost statistic (parity with electricity) ([793763b](https://github.com/TobySmithRM/eon-next-v2/commit/793763be190db0a4bf60a1bd7bfe47a45592ae8e)), closes [#61](https://github.com/TobySmithRM/eon-next-v2/issues/61)
+
+
+### Bug Fixes
+
+* **prices:** treat null valid_from as agreement start in _periods ([71c6673](https://github.com/TobySmithRM/eon-next-v2/commit/71c667313e5ce67fef53f49dee70cfa7fa98ac10))
+
+## [2.6.0](https://github.com/TobySmithRM/eon-next-v2/compare/v2.5.0...v2.6.0) (2026-12-02)
+
+
+### Features
+
+* **dashboard:** split the 1-year chart into peak/off-peak per month ([#39](https://github.com/TobySmithRM/eon-next-v2/issues/39)) ([40bf125](https://github.com/TobySmithRM/eon-next-v2/commit/40bf1255dc243601129d17d31564c33625df6d69)), closes [#36](https://github.com/TobySmithRM/eon-next-v2/issues/36)
+* **overview:** show off-peak/peak hours on the tariff card, unify standing colour ([#40](https://github.com/TobySmithRM/eon-next-v2/issues/40)) ([07629cb](https://github.com/TobySmithRM/eon-next-v2/commit/07629cb68ae074808d204955df91780539d9fcb5))
+* **overview:** show peak/off-peak electricity rates on fuel + tariff cards ([#37](https://github.com/TobySmithRM/eon-next-v2/issues/37)) ([fa09ef7](https://github.com/TobySmithRM/eon-next-v2/commit/fa09ef7e57673b7ca89d4b36eb98cbdfb681814b)), closes [#35](https://github.com/TobySmithRM/eon-next-v2/issues/35)
+
+
+### Bug Fixes
+
+* **backfill:** don't drop the first day of each daily chunk ([#44](https://github.com/TobySmithRM/eon-next-v2/issues/44)) ([e2ff70e](https://github.com/TobySmithRM/eon-next-v2/commit/e2ff70e67d24ce90cb39e755221b705ab81a9e8d))
+* **backfill:** reprice cost once a meter's backfill completes, not per chunk ([#54](https://github.com/TobySmithRM/eon-next-v2/issues/54)) ([535e939](https://github.com/TobySmithRM/eon-next-v2/commit/535e939c732cffc18692cfd96f424e35b8eea9a4)), closes [#53](https://github.com/TobySmithRM/eon-next-v2/issues/53)
+* **dashboard:** price month-to-date with the time-of-use split ([#42](https://github.com/TobySmithRM/eon-next-v2/issues/42)) ([b44277e](https://github.com/TobySmithRM/eon-next-v2/commit/b44277eea3bd842e0d3fd3831175e86d124d0db4))
+* **overview:** project month spend from days with data, not calendar days ([#56](https://github.com/TobySmithRM/eon-next-v2/issues/56)) ([df9abb7](https://github.com/TobySmithRM/eon-next-v2/commit/df9abb7908d6b65798f1e0b4d5572fbeb0d04198)), closes [#55](https://github.com/TobySmithRM/eon-next-v2/issues/55)
+* **tariff:** hold last-good day rates through transient gaps; drop startup retry ([#52](https://github.com/TobySmithRM/eon-next-v2/issues/52)) ([417afaf](https://github.com/TobySmithRM/eon-next-v2/commit/417afaf09b06b3a8ac7f56316c37c1a3975dcc02))
+* **tariff:** show off-peak/peak window times at startup even before rates load ([#50](https://github.com/TobySmithRM/eon-next-v2/issues/50)) ([c4c1462](https://github.com/TobySmithRM/eon-next-v2/commit/c4c1462bac89eb3b32c3bd2f16885a71fb4e3add)), closes [#47](https://github.com/TobySmithRM/eon-next-v2/issues/47)
+* **tariff:** show peak/off-peak windows at startup and retry a missing rate schedule ([#48](https://github.com/TobySmithRM/eon-next-v2/issues/48)) ([147fbb9](https://github.com/TobySmithRM/eon-next-v2/commit/147fbb9a526ced3d96fe3c99b0fa8925a390ebd5)), closes [#47](https://github.com/TobySmithRM/eon-next-v2/issues/47)
+
+## [2.5.0](https://github.com/TobySmithRM/eon-next-v2/compare/v2.4.0...v2.5.0) (2026-11-23)
+
+
+### Features
+
+* **Peak/off-peak history for time-of-use tariffs.** The historical backfill now imports **half-hourly** data for time-of-use meters (e.g. NEXT Drive), so *past* days — not just the last few — split into **off-peak vs peak** usage and cost on the dashboard charts. Flat-rate meters are unaffected and keep the lighter daily backfill. Where E.ON has no half-hourly data for an older period, those days fall back to a daily total automatically. ([#32](https://github.com/TobySmithRM/eon-next-v2/issues/32), [5f4c9ca](https://github.com/TobySmithRM/eon-next-v2/commit/5f4c9ca71b269df69dc00fd94fe76ce399b9d6ca))
+
+
+### Upgrade notes
+
+* Only **electricity** benefits from this — gas and any flat-rate meters aren't time-of-use, so there's nothing to rebuild for them. To re-split your existing **electricity** history *without* re-doing gas, re-run just that one fuel: **Settings → Devices & Services → Eon Next → Configure**, make sure **Clear and rebuild statistics** is on, then turn **Backfill electricity meters** *off* and save, and turn it back *on* and save. Re-including a fuel resets only its own meters, so electricity re-clears and refetches at half-hourly resolution while **gas is left exactly as it is**. This is heavier than a daily backfill, so it fills in gradually in the background. New installs get the split automatically as history imports.
+
+## [2.4.0](https://github.com/TobySmithRM/eon-next-v2/compare/v2.3.3...v2.4.0) (2026-11-19)
+
+This release brings **true historic-rate costing** to the Energy Dashboard, more accurate **gas** figures, and **per-fuel backfill** control — most of it built on contributions from [@miquez](https://github.com/miquez).
+
+- **Historic cost statistics (£) on the Energy Dashboard.** New cost statistics price your usage at the unit rate that was actually in force at the time — including time-of-use tariffs — instead of applying today's rate to past usage ([#22](https://github.com/TobySmithRM/eon-next-v2/issues/22), [#23](https://github.com/TobySmithRM/eon-next-v2/issues/23)). Standing charges can optionally be folded into the cost ([#24](https://github.com/TobySmithRM/eon-next-v2/issues/24)), and the dashboard peak/off-peak split now prices from the same historic rates, so the two always agree. For those on full-day tariffs, there is no need to re-import historic data - you have all you need already. For those on on/off-peak 'time of use' tariffs, the hourly energy data exists from when you first installed the integration, so no need for longer backfill there either.
+- **More accurate gas.** Gas from m³ meters is now converted to kWh. Smart gas meters that report in cubic metres were previously stored as kWh, making gas consumption, cost and the Energy Dashboard roughly 11× too low. New data is now correct automatically. However, gas statistics already imported in m³ are not re‑converted on their own — the backfill keeps a per‑meter cursor and won't re‑fetch finished days — so you may see a step in the gas Energy Dashboard (old m³ values next to new kWh ones). To fix the history, re‑run the gas backfill on its own: Settings → Devices & Services → Eon Next → Configure, turn Backfill gas meters off and save, then turn it back on (with "Clear and rebuild statistics" enabled). This rebuilds gas in kWh and leaves electricity untouched. See Historical backfill → Per‑fuel control. ([#19](https://github.com/TobySmithRM/eon-next-v2/issues/19)), and the calorific value used for that conversion is configurable ([#21](https://github.com/TobySmithRM/eon-next-v2/issues/21)).
+- **Per-fuel backfill control.** Dedicated include switches let you backfill — or re-run — one fuel's history independently of the other.
+- **Steadier startup.** Statistics import no longer blocks Home Assistant startup while waiting on the recorder ([#20](https://github.com/TobySmithRM/eon-next-v2/issues/20)).
+
+### New Contributors
+
+* [@miquez](https://github.com/miquez) made their first contributions 🎉 — [#19](https://github.com/TobySmithRM/eon-next-v2/issues/19), [#20](https://github.com/TobySmithRM/eon-next-v2/issues/20), [#21](https://github.com/TobySmithRM/eon-next-v2/issues/21), [#22](https://github.com/TobySmithRM/eon-next-v2/issues/22), [#23](https://github.com/TobySmithRM/eon-next-v2/issues/23), [#24](https://github.com/TobySmithRM/eon-next-v2/issues/24)
+
+### Features
+
+* **backfill:** per-fuel include switches with re-run-one-fuel support ([eb9b48e](https://github.com/TobySmithRM/eon-next-v2/commit/eb9b48eff0468b18c043218608b185fef5ad642c))
+* **dashboard:** price peak/off-peak split at true-historic rates ([a9759e2](https://github.com/TobySmithRM/eon-next-v2/commit/a9759e201a116f2ffcafd1d03d22f4317856bea9))
+* **gas:** make the calorific value configurable ([#21](https://github.com/TobySmithRM/eon-next-v2/issues/21)) ([64c9533](https://github.com/TobySmithRM/eon-next-v2/commit/64c9533252d8d0ec6860d550e188c9a03be444a9))
+* **statistics:** add cost statistics priced at historic unit rates ([#23](https://github.com/TobySmithRM/eon-next-v2/issues/23)) ([72e44bd](https://github.com/TobySmithRM/eon-next-v2/commit/72e44bdecc195eb0a564fda2bffe985c10c61052))
+* **statistics:** optionally include standing charges in costs ([#24](https://github.com/TobySmithRM/eon-next-v2/issues/24)) ([914337a](https://github.com/TobySmithRM/eon-next-v2/commit/914337a495f7d1e9e433b8fbf25f3d553fc879f8))
+* **tariffs:** look up the price in force at any past hour ([#22](https://github.com/TobySmithRM/eon-next-v2/issues/22)) ([79ff4af](https://github.com/TobySmithRM/eon-next-v2/commit/79ff4af1d85de1d8c926a6ea4a7a6fbf5932932e))
+
+
+### Bug Fixes
+
+* **gas:** convert m³ consumption to kWh ([#19](https://github.com/TobySmithRM/eon-next-v2/issues/19)) ([a8dd7d5](https://github.com/TobySmithRM/eon-next-v2/commit/a8dd7d53fdd316e8f70179223979763ad32b1490))
+* **statistics:** don't block startup on the recorder ([#20](https://github.com/TobySmithRM/eon-next-v2/issues/20)) ([ae3bb71](https://github.com/TobySmithRM/eon-next-v2/commit/ae3bb7114bcf10dadf39e0c219b3829248143d78))
+
+## [2.3.3](https://github.com/TobySmithRM/eon-next-v2/compare/v2.3.2...v2.3.3) (2026-11-13)
+
+
+### Bug Fixes
+
+* **frontend:** bump pinned Node.js to 24.22.3 for security fixes ([19d4dd2](https://github.com/TobySmithRM/eon-next-v2/commit/19d4dd2bbc9286b52da3051f1ccc58d778c6b78a))
+
+## [2.3.2](https://github.com/TobySmithRM/eon-next-v2/compare/v2.3.1...v2.3.2) (2026-11-06)
+
+
+### Bug Fixes
+
+* **manifest:** attribute the integration to the fork owner ([0cada5f](https://github.com/TobySmithRM/eon-next-v2/commit/0cada5f66863d83d2e3b4d0cb12cfba4f61d4085))
+
+## [2.3.1](https://github.com/TobySmithRM/eon-next-v2/compare/v2.3.0...v2.3.1) (2026-11-01)
+
+
+### Bug Fixes
+
+* **auth:** fall back to the API key when the refresh token is rejected ([946452a](https://github.com/TobySmithRM/eon-next-v2/commit/946452aa3e0c922c66cb2e8ecbd577b7274dacfb))
+* **auth:** note the existing API key can be reused on re-auth ([e585f2c](https://github.com/TobySmithRM/eon-next-v2/commit/e585f2c09882c54a0bdfbff9ae8e3066e056b983))
+* **dashboard:** keep off-peak hero rate text white, colour only the border ([c9c1804](https://github.com/TobySmithRM/eon-next-v2/commit/c9c1804e77e71699cbac84a545747198b5c951ff))
+
+## [2.3.0](https://github.com/TobySmithRM/eon-next-v2/compare/v2.2.1...v2.3.0) (2026-10-30)
+
+
+### Features
+
+* **dashboard:** show peak and off-peak unit rates on the tariff hero ([a2fc11b](https://github.com/TobySmithRM/eon-next-v2/commit/a2fc11b0e2b76fa5a1bb1d32e2b6764dcc0101e1))
+
+
+### Bug Fixes
+
+* **dashboard:** count a finished meter as 100% backfill progress ([9ca6528](https://github.com/TobySmithRM/eon-next-v2/commit/9ca65283cd1cab343df1780c9f91dfe3d88d9733))
+
+## [2.2.1](https://github.com/TobySmithRM/eon-next-v2/compare/v2.2.0...v2.2.1) (2026-10-29)
+
+
+### Bug Fixes
+
+* **dashboard:** decorate every day with hourly data, not just the live window ([82de400](https://github.com/TobySmithRM/eon-next-v2/commit/82de400dfcc29e6bb07376f51066afc5b5c971eb))
+
+## [2.2.0](https://github.com/TobySmithRM/eon-next-v2/compare/v2.1.0...v2.2.0) (2026-10-29)
+
+
+### Features
+
+* **dashboard:** weight backfill progress by days across meters ([e338c00](https://github.com/TobySmithRM/eon-next-v2/commit/e338c0003f1ecfd15da75265524b2c8d1c2c6a69))
+
+
+### Bug Fixes
+
+* **tariff:** keep peak/off-peak split stable across day rollover ([f023774](https://github.com/TobySmithRM/eon-next-v2/commit/f02377404b543ec842b25ee8d66fbbf195291994))
+
+## [2.1.0](https://github.com/TobySmithRM/eon-next-v2/compare/v2.0.0...v2.1.0) (2026-10-28)
+
+
+### Features
+
+* **dashboard:** split the electricity daily-cost chart into off-peak vs peak usage for time-of-use tariffs, with an off-peak-vs-peak kWh and spend summary. Applies to recent days that have half-hourly data; older daily-only days render as a single usage segment. Costs use the current rate windows (consistent with the existing current-rates basis).
+* **websocket:** `consumption_history` entries now carry an optional peak/off-peak breakdown (`split_available`, `peak_kwh`, `offpeak_kwh`, `peak_cost`, `offpeak_cost`).
+
+## [2.0.0](https://github.com/TobySmithRM/eon-next-v2/compare/v1.10.0...v2.0.0) (2026-10-27)
+
+
+### ⚠ BREAKING CHANGES
+
+* **auth:** Email/password login has been removed. E.ON's Kraken API no longer
+  accepts password authentication, so the integration now requires a per-account
+  API key (`sk_live_…`). Existing entries will prompt for re-authentication;
+  enter an API key to restore updates. See [API_KEY.md](API_KEY.md) for how to
+  generate one. Any password previously stored in the config entry is scrubbed
+  on re-auth.
+
+
+### Features
+
+* **auth:** add API key login and require it for new and re-authenticated entries
+* **auth:** redact credentials, tokens, and emails from all log output
+* **statistics:** import live consumption via a rolling window that is re-spliced every poll, so late-arriving and partial hours are corrected instead of being stuck until a backfill catch-up
+
+
+### Bug Fixes
+
+* **api:** request half-hourly consumption without `group_by` (E.ON rejects `group_by=half_hour` with HTTP 400) and fetch the live window via `period_from`
+* **statistics:** supersede stale daily buckets with real hourly data instead of double-counting them
+* **coordinator:** diagnose missing same-day half-hourly consumption with a one-off per-run probe
 
 ## [1.10.0](https://github.com/monsagri/eon-next-v2/compare/v1.9.3...v1.10.0) (2026-07-11)
 

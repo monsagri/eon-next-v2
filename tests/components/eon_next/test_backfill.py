@@ -14,6 +14,8 @@ from custom_components.eon_next.const import (
     CONF_BACKFILL_CHUNK_DAYS,
     CONF_BACKFILL_DELAY_SECONDS,
     CONF_BACKFILL_ENABLED,
+    CONF_BACKFILL_INCLUDE_ELECTRICITY,
+    CONF_BACKFILL_INCLUDE_GAS,
     CONF_BACKFILL_LOOKBACK_DAYS,
     CONF_BACKFILL_REBUILD_STATISTICS,
     CONF_BACKFILL_REQUESTS_PER_RUN,
@@ -53,7 +55,11 @@ def _manager(
         async_create_background_task=Mock(),
     )
     api = SimpleNamespace(accounts=[SimpleNamespace(meters=meters)])
-    coordinator = SimpleNamespace(set_statistics_import_enabled=Mock())
+    coordinator = SimpleNamespace(
+        set_statistics_import_enabled=Mock(),
+        async_import_costs=AsyncMock(),
+        async_reprice_costs=AsyncMock(),
+    )
     return EonNextBackfillManager(hass, entry, api, coordinator)
 
 
@@ -181,6 +187,30 @@ async def test_clear_existing_statistics_without_rebuild_marks_done() -> None:
 
 
 @pytest.mark.asyncio
+async def test_rebuild_clears_cost_statistics_too(monkeypatch) -> None:
+    manager = _manager({CONF_BACKFILL_ENABLED: True}, [_meter("m1")])
+    manager._state = {
+        "initialized": True,
+        "rebuild_done": False,
+        "lookback_days": 3650,
+        "meters": {"m1": {"next_start": _REF_DATE_ISO, "done": False, "cleared": False}},
+    }
+    manager._save_state = AsyncMock()  # type: ignore[method-assign]
+    manager.hass.loop = SimpleNamespace(call_soon_threadsafe=lambda fn: fn())
+    recorder = SimpleNamespace(
+        async_clear_statistics=Mock(side_effect=lambda ids, on_done: on_done())
+    )
+    monkeypatch.setattr(backfill_module, "get_instance", lambda _hass: recorder)
+
+    await manager._clear_existing_statistics(manager._eligible_meters())
+
+    assert recorder.async_clear_statistics.call_args.args[0] == [
+        "eon_next:electricity_m1_consumption",
+        "eon_next:electricity_m1_cost",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_run_backfill_cycle_advances_cursor_and_imports(monkeypatch) -> None:
     """A cycle should import one chunk and advance meter cursor."""
     meter = _meter("m1", "electricity")
@@ -221,6 +251,10 @@ async def test_run_backfill_cycle_advances_cursor_and_imports(monkeypatch) -> No
 
     manager.api.async_get_consumption.assert_awaited_once()
     import_mock.assert_awaited_once()
+    # Cost is not priced per chunk; the whole series is repriced once the
+    # meter's history is complete (this chunk reaches yesterday, so done).
+    manager.coordinator.async_import_costs.assert_not_awaited()
+    manager.coordinator.async_reprice_costs.assert_awaited_once_with(meter)
     # Advanced from yesterday to today; done because it reached yesterday.
     assert manager._state["meters"]["m1"]["next_start"] == _REF_DATE_ISO
     assert manager._state["meters"]["m1"]["done"] is True
@@ -272,6 +306,185 @@ async def test_run_backfill_cycle_leaves_cursor_on_api_error(monkeypatch) -> Non
     # Cursor untouched and not marked done: the chunk is retried next cycle.
     assert manager._state["meters"]["m1"]["next_start"] == _REF_PREV_ISO
     assert manager._state["meters"]["m1"]["done"] is False
+
+
+def _tou_manager(meter: SimpleNamespace, *, is_tou: bool) -> EonNextBackfillManager:
+    """A manager whose coordinator reports ``meter`` as TOU or flat-rate."""
+    manager = _manager(
+        {
+            CONF_BACKFILL_ENABLED: True,
+            CONF_BACKFILL_CHUNK_DAYS: 1,
+            CONF_BACKFILL_REQUESTS_PER_RUN: 1,
+            CONF_BACKFILL_DELAY_SECONDS: 0,
+        },
+        [meter],
+    )
+    manager._state = {
+        "initialized": True,
+        "rebuild_done": True,
+        "lookback_days": 3650,
+        "meters": {meter.serial: {"next_start": _REF_PREV_ISO, "done": False}},
+    }
+    manager._save_state = AsyncMock()  # type: ignore[method-assign]
+    manager.coordinator.data = {meter.serial: {"tariff_is_tou": is_tou}}
+    return manager
+
+
+def _half_hourly_entries() -> list[dict]:
+    """Four 30-minute slots on the backfilled day (yesterday)."""
+    day_start = (_REF_DT - timedelta(days=1)).replace(hour=0)
+    return [
+        {
+            "interval_start": (day_start + timedelta(minutes=30 * i)).isoformat(),
+            "interval_end": (day_start + timedelta(minutes=30 * (i + 1))).isoformat(),
+            "consumption": 0.25,
+        }
+        for i in range(4)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_tou_meter_backfilled_half_hourly(monkeypatch) -> None:
+    """A time-of-use meter is fetched half-hourly and imported splittably."""
+    meter = _meter("m1", "electricity")
+    manager = _tou_manager(meter, is_tou=True)
+    manager.api.async_get_consumption = AsyncMock(  # type: ignore[attr-defined]
+        return_value={"results": _half_hourly_entries()}
+    )
+    import_mock = AsyncMock()
+    monkeypatch.setattr(
+        backfill_module, "async_import_historical_statistics", import_mock
+    )
+    monkeypatch.setattr(
+        backfill_module.dt_util, "now", lambda: _REF_DT.replace(hour=12)
+    )
+
+    await manager._run_backfill_cycle()
+
+    # Half-hourly request: group_by omitted (E.ON rejects group_by=half_hour).
+    kwargs = manager.api.async_get_consumption.await_args.kwargs
+    assert kwargs["group_by"] is None
+    # Imported as hourly rows that supersede any prior daily bucket.
+    import_mock.assert_awaited_once()
+    assert import_mock.await_args.kwargs["daily_granularity"] is False
+    assert import_mock.await_args.kwargs["supersede_daily_buckets"] is True
+
+
+@pytest.mark.asyncio
+async def test_flat_rate_meter_backfilled_daily(monkeypatch) -> None:
+    """A flat-rate meter keeps the cheaper daily-bucket backfill."""
+    meter = _meter("m1", "electricity")
+    manager = _tou_manager(meter, is_tou=False)
+    manager.api.async_get_consumption = AsyncMock(  # type: ignore[attr-defined]
+        return_value={"results": [{"interval_start": _REF_PREV_ISO, "consumption": 2.0}]}
+    )
+    import_mock = AsyncMock()
+    monkeypatch.setattr(
+        backfill_module, "async_import_historical_statistics", import_mock
+    )
+    monkeypatch.setattr(
+        backfill_module.dt_util, "now", lambda: _REF_DT.replace(hour=12)
+    )
+
+    await manager._run_backfill_cycle()
+
+    assert manager.api.async_get_consumption.await_args.kwargs["group_by"] == "day"
+    import_mock.assert_awaited_once()
+    assert import_mock.await_args.kwargs["daily_granularity"] is True
+    assert import_mock.await_args.kwargs["supersede_daily_buckets"] is False
+
+
+@pytest.mark.asyncio
+async def test_tou_meter_falls_back_to_daily_when_no_half_hourly(monkeypatch) -> None:
+    """When E.ON has no half-hourly data for a chunk, TOU falls back to daily."""
+    meter = _meter("m1", "electricity")
+    manager = _tou_manager(meter, is_tou=True)
+    # First (half-hourly) request is empty; the daily fallback returns a bucket.
+    manager.api.async_get_consumption = AsyncMock(  # type: ignore[attr-defined]
+        side_effect=[
+            {"results": []},
+            {"results": [{"interval_start": _REF_PREV_ISO, "consumption": 2.0}]},
+        ]
+    )
+    import_mock = AsyncMock()
+    monkeypatch.setattr(
+        backfill_module, "async_import_historical_statistics", import_mock
+    )
+    monkeypatch.setattr(
+        backfill_module.dt_util, "now", lambda: _REF_DT.replace(hour=12)
+    )
+
+    await manager._run_backfill_cycle()
+
+    assert manager.api.async_get_consumption.await_count == 2
+    # Fell back to a daily import.
+    import_mock.assert_awaited_once()
+    assert import_mock.await_args.kwargs["daily_granularity"] is True
+    assert import_mock.await_args.kwargs["supersede_daily_buckets"] is False
+
+
+@pytest.mark.asyncio
+async def test_daily_chunk_covers_first_day_despite_exclusive_boundary(monkeypatch) -> None:
+    """A daily chunk must import its first day even if the API omits period_from.
+
+    E.ON's consumption endpoint doesn't return the bucket whose interval_start
+    equals period_from, which previously dropped the first day of every daily
+    chunk (every Nth day on an N-day chunk). The request window now starts a day
+    early so the whole chunk is covered.
+    """
+    meter = _meter("g1", "gas")
+    manager = _manager(
+        {
+            CONF_BACKFILL_ENABLED: True,
+            CONF_BACKFILL_CHUNK_DAYS: 4,
+            CONF_BACKFILL_REQUESTS_PER_RUN: 1,
+            CONF_BACKFILL_DELAY_SECONDS: 0,
+        },
+        [meter],
+    )
+    start = _REF_DATE - timedelta(days=8)  # a full 4-day chunk, all before yesterday
+    end = start + timedelta(days=3)
+    manager._state = {
+        "initialized": True,
+        "rebuild_done": True,
+        "lookback_days": 3650,
+        "meters": {"g1": {"next_start": start.isoformat(), "done": False}},
+    }
+    manager._save_state = AsyncMock()  # type: ignore[method-assign]
+
+    def fake_api(*_args, **kwargs):
+        # Simulate the exclusive lower bound: only days *after* period_from.
+        pf = datetime.fromisoformat(kwargs["period_from"].replace("Z", "+00:00"))
+        pt = datetime.fromisoformat(kwargs["period_to"].replace("Z", "+00:00"))
+        results = []
+        cur = pf + timedelta(days=1)
+        while cur < pt:
+            results.append(
+                {"interval_start": cur.strftime("%Y-%m-%dT%H:%M:%SZ"), "consumption": 10.0}
+            )
+            cur += timedelta(days=1)
+        return {"results": results}
+
+    manager.api.async_get_consumption = AsyncMock(side_effect=fake_api)  # type: ignore[attr-defined]
+    import_mock = AsyncMock()
+    monkeypatch.setattr(
+        backfill_module, "async_import_historical_statistics", import_mock
+    )
+    monkeypatch.setattr(
+        backfill_module.dt_util, "now", lambda: _REF_DT.replace(hour=12)
+    )
+
+    await manager._run_backfill_cycle()
+
+    import_mock.assert_awaited_once()
+    imported = import_mock.await_args.args[3]
+    days = {
+        datetime.fromisoformat(r["interval_start"].replace("Z", "+00:00")).date()
+        for r in imported
+    }
+    # Every day of the chunk is present - crucially its first day.
+    for i in range(4):
+        assert (start + timedelta(days=i)) in days
 
 
 # --- meters_progress attribute tests ---
@@ -387,3 +600,159 @@ def test_meters_progress_invalid_next_start(monkeypatch) -> None:
     prog = status["meters_progress"]["m1"]
     assert prog["days_completed"] == 0
     assert prog["days_remaining"] == 10
+
+
+# --- Per-fuel backfill switches -------------------------------------------
+
+
+def test_eligible_meters_respects_fuel_switches() -> None:
+    meters = [_meter("e1", "electricity"), _meter("g1", "gas")]
+
+    def serials(options: dict) -> set[str]:
+        return {m.serial for m in _manager(options, meters)._eligible_meters()}
+
+    assert serials({}) == {"e1", "g1"}  # default: both
+    assert serials({CONF_BACKFILL_INCLUDE_GAS: False}) == {"e1"}
+    assert serials({CONF_BACKFILL_INCLUDE_ELECTRICITY: False}) == {"g1"}
+    assert (
+        serials(
+            {
+                CONF_BACKFILL_INCLUDE_ELECTRICITY: False,
+                CONF_BACKFILL_INCLUDE_GAS: False,
+            }
+        )
+        == set()
+    )
+
+
+@pytest.mark.asyncio
+async def test_initialize_marks_meters_not_cleared() -> None:
+    meters = [_meter("e1", "electricity"), _meter("g1", "gas")]
+    manager = _manager({CONF_BACKFILL_LOOKBACK_DAYS: 10}, meters)
+    manager._state = {
+        "initialized": False,
+        "rebuild_done": False,
+        "lookback_days": 0,
+        "meters": {},
+        "include": {},
+    }
+    manager._save_state = AsyncMock()  # type: ignore[method-assign]
+
+    await manager._initialize_or_reset_progress(manager._eligible_meters())
+
+    assert manager._state["meters"]["e1"]["cleared"] is False
+    assert manager._state["meters"]["g1"]["cleared"] is False
+    assert manager._state["include"] == {"electricity": True, "gas": True}
+
+
+@pytest.mark.asyncio
+async def test_reinclusion_resets_only_that_fuel() -> None:
+    meters = [_meter("e1", "electricity"), _meter("g1", "gas")]
+    manager = _manager(
+        {CONF_BACKFILL_LOOKBACK_DAYS: 10, CONF_BACKFILL_INCLUDE_GAS: True}, meters
+    )
+    # Both previously finished; gas was last switched OFF.
+    manager._state = {
+        "initialized": True,
+        "rebuild_done": True,
+        "lookback_days": 10,
+        "meters": {
+            "e1": {"next_start": _REF_NEXT_ISO, "done": True, "cleared": True},
+            "g1": {"next_start": _REF_NEXT_ISO, "done": True, "cleared": True},
+        },
+        "include": {"electricity": True, "gas": False},
+    }
+    manager._save_state = AsyncMock()  # type: ignore[method-assign]
+
+    await manager._initialize_or_reset_progress(manager._eligible_meters())
+
+    # Gas re-included -> reset for a fresh re-run (and re-clear).
+    assert manager._state["meters"]["g1"]["done"] is False
+    assert manager._state["meters"]["g1"]["cleared"] is False
+    assert manager._state["meters"]["g1"]["next_start"] == _LOOKBACK_START_ISO
+    # Electricity left exactly as it was.
+    assert manager._state["meters"]["e1"]["done"] is True
+    assert manager._state["meters"]["e1"]["cleared"] is True
+    assert manager._state["meters"]["e1"]["next_start"] == _REF_NEXT_ISO
+    assert manager._state["include"] == {"electricity": True, "gas": True}
+
+
+@pytest.mark.asyncio
+async def test_clear_statistics_only_clears_uncleared_meters(monkeypatch) -> None:
+    meters = [_meter("e1", "electricity"), _meter("g1", "gas")]
+    manager = _manager({CONF_BACKFILL_REBUILD_STATISTICS: True}, meters)
+    manager._state = {
+        "initialized": True,
+        "rebuild_done": False,
+        "lookback_days": 10,
+        "meters": {
+            "e1": {"next_start": _REF_DATE_ISO, "done": False, "cleared": True},
+            "g1": {"next_start": _REF_DATE_ISO, "done": False, "cleared": False},
+        },
+        "include": {"electricity": True, "gas": True},
+    }
+    manager._save_state = AsyncMock()  # type: ignore[method-assign]
+
+    cleared_ids: list[str] = []
+
+    def fake_clear(ids, on_done):
+        cleared_ids.extend(ids)
+        on_done()
+
+    monkeypatch.setattr(
+        backfill_module,
+        "get_instance",
+        lambda hass: SimpleNamespace(async_clear_statistics=fake_clear),
+    )
+    manager.hass.loop = SimpleNamespace(call_soon_threadsafe=lambda fn: fn())
+
+    await manager._clear_existing_statistics(manager._eligible_meters())
+
+    # Only the gas meter (cleared=False) had its statistics cleared - both its
+    # consumption and cost statistic IDs - and electricity's were untouched.
+    assert len(cleared_ids) == 2
+    assert all("g1" in sid for sid in cleared_ids)
+    assert not any("e1" in sid for sid in cleared_ids)
+    assert manager._state["meters"]["g1"]["cleared"] is True
+    assert manager._state["meters"]["e1"]["cleared"] is True  # unchanged
+
+
+@pytest.mark.asyncio
+async def test_ensure_state_loaded_migrates_cleared_from_rebuild_done() -> None:
+    manager = _manager({}, [_meter("e1", "electricity")])
+    old_state = {
+        "initialized": True,
+        "rebuild_done": True,
+        "lookback_days": 10,
+        "meters": {"e1": {"next_start": _REF_DATE_ISO, "done": True}},
+    }
+    manager._store = SimpleNamespace(  # type: ignore[assignment]
+        async_load=AsyncMock(return_value=old_state),
+        async_save=AsyncMock(),
+    )
+
+    await manager._ensure_state_loaded()
+
+    # Missing per-meter "cleared" inherits the old global rebuild_done (True),
+    # so an established series is never re-wiped on upgrade.
+    assert manager._state["meters"]["e1"]["cleared"] is True
+    assert manager._state["include"] == {}
+
+
+@pytest.mark.asyncio
+async def test_ensure_state_loaded_migrates_uncleared_when_rebuild_not_done() -> None:
+    manager = _manager({}, [_meter("e1", "electricity")])
+    old_state = {
+        "initialized": True,
+        "rebuild_done": False,
+        "lookback_days": 10,
+        "meters": {"e1": {"next_start": _REF_DATE_ISO, "done": False}},
+    }
+    manager._store = SimpleNamespace(  # type: ignore[assignment]
+        async_load=AsyncMock(return_value=old_state),
+        async_save=AsyncMock(),
+    )
+
+    await manager._ensure_state_loaded()
+
+    assert manager._state["meters"]["e1"]["cleared"] is False

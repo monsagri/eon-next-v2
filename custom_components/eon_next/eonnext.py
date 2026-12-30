@@ -5,19 +5,70 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 import aiohttp
 
-from .const import API_BASE_URL
+from .const import API_BASE_URL, GAS_CALORIC_VALUE, GAS_VOLUME_CORRECTION
 
 _LOGGER = logging.getLogger(__name__)
+
+# E.ON's GraphQL validation errors echo the submitted variables back verbatim
+# (including passwords and API keys), and REST error bodies can carry tokens.
+# Everything that reaches a log line goes through ``redact_secrets`` first.
+_REDACT_KEY_VALUE_RE = re.compile(
+    r"""(?P<key>['"]?(?:password|api_?key|refresh_?token|token|secret|identifier|email|authorization)['"]?\s*[:=]\s*)"""
+    r"""(?P<val>'[^']*'|"[^"]*"|[^\s,;}\]]+)""",
+    re.IGNORECASE,
+)
+_REDACT_PATTERNS = (
+    (re.compile(r"sk_(?:live|test)_[A-Za-z0-9_\-]+"), "sk_***"),
+    (re.compile(r"eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]*"), "***jwt***"),
+    (re.compile(r"[\w.+\-]+@[\w\-]+\.[\w.\-]+"), "***@***"),
+)
+
+
+def redact_secrets(value: Any) -> str:
+    """Return ``value`` as text with credentials, tokens and emails masked."""
+    text = value if isinstance(value, str) else str(value)
+
+    def _mask(match: re.Match[str]) -> str:
+        val = match.group("val")
+        quote = val[0] if val[:1] in ("'", '"') else ""
+        return f"{match.group('key')}{quote}***{quote}"
+
+    text = _REDACT_KEY_VALUE_RE.sub(_mask, text)
+    for pattern, replacement in _REDACT_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def _redacted_error_messages(errors: Any) -> Any:
+    """Redacted GraphQL error messages, or a placeholder when absent."""
+    if not isinstance(errors, list):
+        return "Unknown error"
+    messages = [
+        redact_secrets(e.get("message", "error")) for e in errors if isinstance(e, dict)
+    ]
+    return messages or "Unknown error"
 
 METER_TYPE_GAS = "gas"
 METER_TYPE_ELECTRIC = "electricity"
 METER_TYPE_UNKNOWN = "unknown"
+
+# Price lists in the public products API.
+UNIT_RATES = "standard-unit-rates"
+STANDING_CHARGES = "standing-charges"
+
+
+def gas_m3_to_kwh(
+    m3_value: float, calorific_value: float = GAS_CALORIC_VALUE
+) -> float:
+    """Convert a gas volume in m³ to kWh."""
+    return round(m3_value * GAS_VOLUME_CORRECTION * calorific_value / 3.6, 3)
 
 
 GET_ACCOUNT_DEVICES_QUERY = """
@@ -113,6 +164,11 @@ query getAccountAgreements($accountNumber: String!) {
 """
 
 
+# The same query including past agreements, for pricing historic consumption.
+GET_AGREEMENT_HISTORY_QUERY = GET_ACCOUNT_AGREEMENTS_QUERY.replace(
+    "agreements {", "agreements(includeInactive: true) {"
+)
+
 # Treat the access token as expired this many seconds before its real
 # expiry, so a token is proactively refreshed rather than sent moments
 # before it lapses (or being rejected under mild server clock skew).
@@ -137,6 +193,10 @@ class EonNextApiError(Exception):
     """Raised when an API call fails."""
 
 
+class EonNextNotFoundError(EonNextApiError):
+    """Raised when the API has no such resource, e.g. a retired product."""
+
+
 @dataclass(slots=True)
 class SmartChargingDevice:
     """Smart charging device metadata."""
@@ -151,6 +211,10 @@ class EonNext:
     def __init__(self):
         self.username = ""
         self.password = ""
+        # Long-lived per-account API key (``sk_live_...``). When set it is used
+        # instead of the username/password to obtain tokens, because E.ON is
+        # moving away from credential logins.
+        self.api_key: str | None = None
         self._session: aiohttp.ClientSession | None = None
         self._auth_lock = asyncio.Lock()
         self._on_token_update: Callable[[str], None] | None = None
@@ -255,17 +319,33 @@ class EonNext:
             return False
         return True
 
+    async def __login_with_stored_credentials(self) -> bool:
+        """Log in with the stored API key (the only supported credential)."""
+        if self.api_key:
+            return await self.login_with_api_key(initialise=False)
+        _LOGGER.warning(
+            "No API key configured; E.ON no longer accepts password logins. "
+            "Re-authenticate the integration with an API key"
+        )
+        return False
+
     async def __auth_token(self) -> str:
         async with self._auth_lock:
             if not self.__auth_token_is_valid():
                 if self.__refresh_token_is_valid():
-                    await self.__login_with_refresh_token()
+                    # A refresh token can look valid locally yet be rejected by
+                    # E.ON. On rejection fall back to the stored API key instead
+                    # of escalating to a manual re-auth prompt. (Transient API
+                    # errors raise rather than return False, so they propagate
+                    # and are retried later.)
+                    if not await self.__login_with_refresh_token():
+                        _LOGGER.warning(
+                            "Stored E.ON refresh token was rejected; "
+                            "falling back to the stored API key"
+                        )
+                        await self.__login_with_stored_credentials()
                 else:
-                    await self.login_with_username_and_password(
-                        self.username,
-                        self.password,
-                        initialise=False,
-                    )
+                    await self.__login_with_stored_credentials()
 
             if not self.__auth_token_is_valid():
                 raise EonNextAuthError("Unable to authenticate")
@@ -273,26 +353,29 @@ class EonNext:
             return self.auth["token"]["token"]
 
     async def _force_token_refresh(self) -> bool:
-        """Force a new access token after a server 401, ignoring the cache.
+        """Force a new access token after a server 401/403, ignoring the cache.
 
         The cached access token can look valid locally yet be rejected by the
         server (mild clock skew, or expiry between issue and arrival).  This
         invalidates it and refreshes once under the auth lock so a single 401
         is retried transparently rather than escalating to a re-auth prompt.
-        Returns ``True`` if a valid token was obtained.
+        If the stored refresh token is itself rejected, fall back to the stored
+        API key before giving up.  Returns ``True`` if a valid token was
+        obtained.
         """
         async with self._auth_lock:
             # Drop the cached access token so the refresh cannot short-circuit.
             self.auth["token"]["token"] = None
             self.auth["token"]["expires"] = None
             if self.__refresh_token_is_valid():
-                await self.__login_with_refresh_token()
+                if not await self.__login_with_refresh_token():
+                    _LOGGER.warning(
+                        "E.ON refresh token was rejected after a 401/403; "
+                        "falling back to the stored API key"
+                    )
+                    await self.__login_with_stored_credentials()
             else:
-                await self.login_with_username_and_password(
-                    self.username,
-                    self.password,
-                    initialise=False,
-                )
+                await self.__login_with_stored_credentials()
             return self.__auth_token_is_valid()
 
     async def _get_session(self) -> aiohttp.ClientSession:
@@ -375,13 +458,19 @@ class EonNext:
                         _LOGGER.warning(
                             "GraphQL errors in %s response: %s",
                             operation,
-                            [e.get("message", str(e)) for e in errors if isinstance(e, dict)],
+                            [
+                                redact_secrets(e.get("message", str(e)))
+                                for e in errors
+                                if isinstance(e, dict)
+                            ],
                         )
 
                     return result
 
             except aiohttp.ClientError as err:
-                _LOGGER.error("GraphQL request failed for %s: %s", operation, err)
+                _LOGGER.error(
+                    "GraphQL request failed for %s: %s", operation, redact_secrets(err)
+                )
                 raise EonNextApiError(f"API request failed: {err}") from err
 
     async def login_with_username_and_password(
@@ -390,6 +479,12 @@ class EonNext:
         password: str | None = None,
         initialise: bool = True,
     ) -> bool:
+        """Legacy password login.
+
+        E.ON removed the email/password fields from its token mutation, so this
+        is rejected by the live API.  It is kept only for API compatibility;
+        the integration itself authenticates with an API key.
+        """
         if username is not None:
             self.username = username
         if password is not None:
@@ -420,14 +515,42 @@ class EonNext:
                 await self.__init_accounts()
             return True
 
-        errors = result.get("errors")
-        if isinstance(errors, list):
-            summary: Any = [
-                e.get("message", "error") for e in errors if isinstance(e, dict)
-            ] or "Unknown error"
-        else:
-            summary = "Unknown error"
+        summary = _redacted_error_messages(result.get("errors"))
         _LOGGER.error("Authentication failed: %s", summary)
+        self.__reset_authentication()
+        return False
+
+    async def login_with_api_key(
+        self,
+        api_key: str | None = None,
+        initialise: bool = True,
+    ) -> bool:
+        """Obtain a Kraken JWT from a per-account API key (``sk_live_...``)."""
+        if api_key is not None:
+            self.api_key = api_key
+
+        try:
+            result = await self._graphql_post(
+                "apiKeyAuthentication",
+                "mutation apiKeyAuthentication($input: ObtainJSONWebTokenInput!) {obtainKrakenToken(input: $input) {    payload    refreshExpiresIn    refreshToken    token    __typename}}",
+                {"input": {"APIKey": self.api_key}},
+                False,
+            )
+        except EonNextAuthError:
+            self.__reset_authentication()
+            return False
+        except EonNextApiError:
+            # API/transient error - don't destroy auth state.
+            raise
+
+        if self._json_contains_key_chain(result, ["data", "obtainKrakenToken", "token"]):
+            self.__store_authentication(result["data"]["obtainKrakenToken"])
+            if initialise:
+                await self.__init_accounts()
+            return True
+
+        summary = _redacted_error_messages(result.get("errors"))
+        _LOGGER.error("API key authentication failed: %s", summary)
         self.__reset_authentication()
         return False
 
@@ -470,6 +593,7 @@ class EonNext:
 
     def __reset_accounts(self):
         self.accounts: list[EnergyAccount] = []
+        self.gas_calorific_value: float = GAS_CALORIC_VALUE
 
     async def __get_account_info(self) -> list[dict[str, Any]]:
         """Fetch account numbers and balances from the logged-in user query.
@@ -520,12 +644,35 @@ class EonNext:
 
         return balances
 
+    def _convert_gas_consumption(
+        self, serial: str, results: list[dict[str, Any]]
+    ) -> None:
+        """Convert gas consumption to kWh in place when the meter reports m³."""
+        meter = next(
+            (
+                meter
+                for account in self.accounts
+                for meter in account.meters
+                if isinstance(meter, GasMeter) and meter.serial == serial
+            ),
+            None,
+        )
+        if meter is None or not meter.reports_cubic_metres():
+            return
+        for row in results:
+            try:
+                row["consumption"] = gas_m3_to_kwh(
+                    float(row["consumption"]), self.gas_calorific_value
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+
     async def async_get_consumption(
         self,
         meter_type: str,
         supply_point_id: str,
         serial: str,
-        group_by: str = "day",
+        group_by: str | None = "day",
         page_size: int = 10,
         period_from: str | None = None,
         period_to: str | None = None,
@@ -541,7 +688,9 @@ class EonNext:
         else:
             return None
 
-        params: dict[str, str] = {"group_by": group_by, "page_size": str(page_size)}
+        params: dict[str, str] = {"page_size": str(page_size)}
+        if group_by:
+            params["group_by"] = group_by
         if period_from:
             params["period_from"] = period_from
         if period_to:
@@ -566,6 +715,8 @@ class EonNext:
                     if response.status == 200:
                         data = await response.json()
                         if "results" in data:
+                            if meter_type == METER_TYPE_GAS:
+                                self._convert_gas_consumption(serial, data["results"])
                             return data
                         # 200 with no results key: genuine "no data for this
                         # period" - distinct from a transport error below.
@@ -574,8 +725,14 @@ class EonNext:
                     # Non-200 is a transport/server error, not "no data".  Raise
                     # so callers (backfill, coordinator) can retry the same
                     # period instead of silently advancing past a permanent hole.
+                    detail = ""
+                    try:
+                        detail = redact_secrets((await response.text())[:300]).strip()
+                    except Exception:  # pylint: disable=broad-except
+                        detail = ""
+                    suffix = f": {detail}" if detail else ""
                     raise EonNextApiError(
-                        f"REST consumption endpoint returned status {response.status}"
+                        f"REST consumption endpoint returned status {response.status}{suffix}"
                     )
             except aiohttp.ClientError as err:
                 _LOGGER.debug("REST consumption request failed for %s: %s", serial, err)
@@ -603,6 +760,39 @@ class EonNext:
         if isinstance(schedule, list):
             return schedule
         return None
+
+    async def async_get_tariff_agreements(
+        self,
+        account_number: str,
+    ) -> dict[str, list[dict[str, Any]]] | None:
+        """Fetch every tariff agreement, past and present, per meter point.
+
+        Returns a dict keyed by supply point ID (MPAN/MPRN).
+        """
+        if not account_number:
+            return None
+
+        result = await self._graphql_post(
+            "getAccountAgreements",
+            GET_AGREEMENT_HISTORY_QUERY,
+            {"accountNumber": account_number},
+        )
+        if not self._json_contains_key_chain(result, ["data", "properties"]):
+            return None
+
+        agreements: dict[str, list[dict[str, Any]]] = {}
+        for prop in result["data"]["properties"]:
+            if not isinstance(prop, dict):
+                continue
+            for points, id_key in (
+                (prop.get("electricityMeterPoints", []), "mpan"),
+                (prop.get("gasMeterPoints", []), "mprn"),
+            ):
+                for point in points:
+                    point_id = point.get(id_key)
+                    if point_id:
+                        agreements[point_id] = point.get("agreements") or []
+        return agreements
 
     async def async_get_tariff_data(
         self,
@@ -657,6 +847,41 @@ class EonNext:
                     tariffs[mprn] = active
 
         return tariffs or None
+
+    async def async_get_tariff_rates(
+        self, tariff_code: str, kind: str
+    ) -> list[dict[str, Any]]:
+        """Fetch every rate of one ``kind`` a single-rate tariff has had.
+
+        ``kind`` is :data:`UNIT_RATES` or :data:`STANDING_CHARGES`.  The
+        products API is public, so no token is sent.
+        """
+        parts = tariff_code.split("-")
+        fuel = "gas" if parts[0] == "G" else "electricity"
+        product = "-".join(parts[2:-1])
+        url: str | None = (
+            f"{API_BASE_URL}/products/{product}/{fuel}-tariffs/{tariff_code}"
+            f"/{kind}/?page_size=1500"
+        )
+        rates: list[dict[str, Any]] = []
+        session = await self._get_session()
+        while url:
+            try:
+                async with session.get(url) as response:
+                    if response.status == 404:
+                        raise EonNextNotFoundError(f"{kind} for {tariff_code} not found")
+                    if response.status != 200:
+                        raise EonNextApiError(
+                            f"{kind} for {tariff_code} returned status {response.status}"
+                        )
+                    data = await response.json()
+            except aiohttp.ClientError as err:
+                raise EonNextApiError(
+                    f"{kind} request failed for {tariff_code}: {err}"
+                ) from err
+            rates.extend(data.get("results") or [])
+            url = data.get("next")
+        return rates
 
     @staticmethod
     def _find_active_agreement(
@@ -771,7 +996,7 @@ class EnergyAccount:
     async def _load_meters(self):
         result = await self.api._graphql_post(
             "getAccountMeterSelector",
-            "query getAccountMeterSelector($accountNumber: String!, $showInactive: Boolean!) {\n  properties(accountNumber: $accountNumber) {\n    ...MeterSelectorPropertyFields\n    __typename\n  }\n}\n\nfragment MeterSelectorPropertyFields on PropertyType {\n  __typename\n  electricityMeterPoints {\n    ...MeterSelectorElectricityMeterPointFields\n    __typename\n  }\n  gasMeterPoints {\n    ...MeterSelectorGasMeterPointFields\n    __typename\n  }\n  id\n  postcode\n}\n\nfragment MeterSelectorElectricityMeterPointFields on ElectricityMeterPointType {\n  __typename\n  id\n  mpan\n  meters(includeInactive: $showInactive) {\n    ...MeterSelectorElectricityMeterFields\n    __typename\n  }\n}\n\nfragment MeterSelectorElectricityMeterFields on ElectricityMeterType {\n  __typename\n  activeTo\n  id\n  registers {\n    id\n    name\n    __typename\n  }\n  serialNumber\n}\n\nfragment MeterSelectorGasMeterPointFields on GasMeterPointType {\n  __typename\n  id\n  mprn\n  meters(includeInactive: $showInactive) {\n    ...MeterSelectorGasMeterFields\n    __typename\n  }\n}\n\nfragment MeterSelectorGasMeterFields on GasMeterType {\n  __typename\n  activeTo\n  id\n  registers {\n    id\n    name\n    __typename\n  }\n  serialNumber\n}\n",
+            "query getAccountMeterSelector($accountNumber: String!, $showInactive: Boolean!) {\n  properties(accountNumber: $accountNumber) {\n    ...MeterSelectorPropertyFields\n    __typename\n  }\n}\n\nfragment MeterSelectorPropertyFields on PropertyType {\n  __typename\n  electricityMeterPoints {\n    ...MeterSelectorElectricityMeterPointFields\n    __typename\n  }\n  gasMeterPoints {\n    ...MeterSelectorGasMeterPointFields\n    __typename\n  }\n  id\n  postcode\n}\n\nfragment MeterSelectorElectricityMeterPointFields on ElectricityMeterPointType {\n  __typename\n  id\n  mpan\n  meters(includeInactive: $showInactive) {\n    ...MeterSelectorElectricityMeterFields\n    __typename\n  }\n}\n\nfragment MeterSelectorElectricityMeterFields on ElectricityMeterType {\n  __typename\n  activeTo\n  id\n  registers {\n    id\n    name\n    __typename\n  }\n  serialNumber\n}\n\nfragment MeterSelectorGasMeterPointFields on GasMeterPointType {\n  __typename\n  id\n  mprn\n  meters(includeInactive: $showInactive) {\n    ...MeterSelectorGasMeterFields\n    __typename\n  }\n}\n\nfragment MeterSelectorGasMeterFields on GasMeterType {\n  __typename\n  activeTo\n  consumptionUnits\n  id\n  registers {\n    id\n    name\n    __typename\n  }\n  serialNumber\n}\n",
             {
                 "accountNumber": self.account_number,
                 "showInactive": False,
@@ -815,6 +1040,7 @@ class EnergyAccount:
                         meter_config["id"],
                         meter_config["serialNumber"],
                         supply_point_id,
+                        meter_config.get("consumptionUnits"),
                     )
                     self.meters.append(meter)
 
@@ -1041,9 +1267,16 @@ class GasMeter(EnergyMeter):
         meter_id: str,
         serial: str,
         supply_point_id: str = "",
+        consumption_units: str | None = None,
     ):
         super().__init__(account, meter_id, serial, supply_point_id)
         self.type = METER_TYPE_GAS
+        self.consumption_units = consumption_units
+
+    def reports_cubic_metres(self) -> bool:
+        """Return True when the meter reports consumption in m³."""
+        units = (self.consumption_units or "").lower().replace("³", "3")
+        return units == "m3"
 
     async def _update(self):
         result = await self.api._graphql_post(
@@ -1064,12 +1297,4 @@ class GasMeter(EnergyMeter):
 
     def get_latest_reading_kwh(self, m3_value: float) -> float:
         """Convert gas m3 reading to kWh."""
-        from .const import GAS_CALORIC_VALUE, GAS_VOLUME_CORRECTION
-
-        kwh = m3_value * GAS_VOLUME_CORRECTION
-        kwh = kwh * GAS_CALORIC_VALUE
-        kwh = kwh / 3.6
-        # Keep sub-kWh precision (whole-kWh rounding loses real consumption on
-        # small deltas).  Calorific value is a fixed approximation (38) - real
-        # per-period values vary and would need a dedicated API source.
-        return round(kwh, 3)
+        return gas_m3_to_kwh(m3_value, self.api.gas_calorific_value)
