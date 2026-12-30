@@ -7,8 +7,8 @@
  * handful of HA entity states for the tariff page + account balance (Path B).
  */
 
-const ELEC_SERIAL = '19L3981595'
-const GAS_SERIAL = 'E6S27183321961'
+const ELEC_SERIAL = '21L0000001'
+const GAS_SERIAL = 'E6S00000000001'
 const ELEC_RATE = 0.2117
 const GAS_RATE = 0.0495
 const ELEC_STANDING = 0.35
@@ -150,15 +150,15 @@ function historyFor(serial, days) {
 
 function buildStates() {
   return {
-    'sensor.19l3981595_account_balance': {
-      entity_id: 'sensor.19l3981595_account_balance',
+    'sensor.21l0000001_account_balance': {
+      entity_id: 'sensor.21l0000001_account_balance',
       state: '42.17',
       attributes: { account_number: 'A-123', unit_of_measurement: 'GBP' },
       last_changed: '',
       last_updated: ''
     },
-    'sensor.19l3981595_current_tariff': {
-      entity_id: 'sensor.19l3981595_current_tariff',
+    'sensor.21l0000001_current_tariff': {
+      entity_id: 'sensor.21l0000001_current_tariff',
       state: 'Next Fixed 12m v106',
       attributes: {
         tariff_code: 'E-1R-NEXT-FIXED-12M-V106-A',
@@ -169,36 +169,36 @@ function buildStates() {
       last_changed: '',
       last_updated: ''
     },
-    'sensor.19l3981595_previous_unit_rate': {
-      entity_id: 'sensor.19l3981595_previous_unit_rate',
+    'sensor.21l0000001_previous_unit_rate': {
+      entity_id: 'sensor.21l0000001_previous_unit_rate',
       state: '0.2034',
       attributes: { valid_to: isoDaysAgo(3) },
       last_changed: '',
       last_updated: ''
     },
-    'sensor.19l3981595_next_unit_rate': {
-      entity_id: 'sensor.19l3981595_next_unit_rate',
+    'sensor.21l0000001_next_unit_rate': {
+      entity_id: 'sensor.21l0000001_next_unit_rate',
       state: '0.2117',
       attributes: {},
       last_changed: '',
       last_updated: ''
     },
-    'event.19l3981595_current_day_rates': {
-      entity_id: 'event.19l3981595_current_day_rates',
+    'event.21l0000001_current_day_rates': {
+      entity_id: 'event.21l0000001_current_day_rates',
       state: '2026-07-09T00:00:00+00:00',
       attributes: { rates: buildFlatDayRates(ELEC_RATE) },
       last_changed: '',
       last_updated: ''
     },
-    'sensor.e6s27183321961_previous_unit_rate': {
-      entity_id: 'sensor.e6s27183321961_previous_unit_rate',
+    'sensor.e6s00000000001_previous_unit_rate': {
+      entity_id: 'sensor.e6s00000000001_previous_unit_rate',
       state: '0.0471',
       attributes: { valid_to: isoDaysAgo(3) },
       last_changed: '',
       last_updated: ''
     },
-    'sensor.e6s27183321961_next_unit_rate': {
-      entity_id: 'sensor.e6s27183321961_next_unit_rate',
+    'sensor.e6s00000000001_next_unit_rate': {
+      entity_id: 'sensor.e6s00000000001_next_unit_rate',
       state: '0.0495',
       attributes: {},
       last_changed: '',
