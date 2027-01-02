@@ -209,7 +209,7 @@ To create a key:
 1. Log in to your account at [www.eonnext.com](https://www.eonnext.com) in a desktop browser.
 2. Open the browser developer tools (F12) and go to the **Console** tab. Browsers may ask you to type `allow pasting` first.
 3. Paste the script below and press Enter. It reads the session token your browser already holds, only talks to `api.eonnext-kraken.energy`, and creates a key only if you do not already have one.
-4. Copy the key (it starts with `sk_live_`), store it in a password manager, and paste it into Home Assistant. It is shown once and should be treated like a password.
+4. Copy the key (it starts with `sk_live_`), store it in a password manager, and paste it into Home Assistant. Treat it like a password: never post it, for example in an issue or a screenshot.
 
 ```js
 (async () => {
@@ -226,15 +226,20 @@ To create a key:
     body: JSON.stringify({ query }),
   }).then((r) => r.json());
   const existing = await gql('query { viewer { liveSecretKey } }');
-  if (existing.errors || existing.data.viewer.liveSecretKey) {
-    return console.log('Not creating a key (one may already exist):', JSON.stringify(existing.errors ?? existing.data));
+  if (existing.errors) {
+    return console.log('E.ON refused the request:', existing.errors.map((e) => e.message).join('; '));
   }
+  const key = existing.data.viewer.liveSecretKey;
+  if (key) return console.log('You already have an API key. Keep it secret:', key);
   const created = await gql('mutation { regenerateSecretKey { key } }');
-  console.log('API key:', created.data?.regenerateSecretKey?.key ?? JSON.stringify(created.errors));
+  if (created.errors) {
+    return console.log('E.ON did not create a key:', created.errors.map((e) => e.message).join('; '));
+  }
+  console.log('Your new API key. Keep it secret:', created.data.regenerateSecretKey.key);
 })();
 ```
 
-Only run console scripts you have read and understand. If a key already exists the script will not replace it; use the key you saved earlier.
+Only run console scripts you have read and understand. If you already have a key, the script shows that one and does not replace it. If E.ON refused the request, your sign-in has probably expired: reload the page, log in and run it again.
 
 ## Historical backfill (configurable)
 
