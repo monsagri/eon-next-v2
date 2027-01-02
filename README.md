@@ -15,6 +15,12 @@ A custom integration that brings your E.ON Next electricity, gas and EV‑chargi
 [![Sponsor](https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/monsagri)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ffdd00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/monsagri)
 
+> [!TIP]
+> **There is a newer integration by the same author: [Fusebox](https://github.com/monsagri/ha-fusebox-energy).**
+> It does most of what this one does for E.ON Next, and adds a comparison with other suppliers' plans, a check of your bills, a monthly budget and support for several homes. Octopus, EDF and Good Energy accounts work too, in beta.
+>
+> Both can run side by side with the same API key. See [what moves over and how](https://github.com/monsagri/ha-fusebox-energy/blob/main/docs/migrating-from-eon-next.md).
+
 ---
 
 ## The EON Next dashboard
